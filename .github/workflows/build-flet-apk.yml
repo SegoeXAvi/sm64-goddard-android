@@ -58,14 +58,14 @@ jobs:
             -Iinclude -Isrc -Isrc/goddard -lm \
             -o flet_app/src/jniLibs/arm64-v8a/libgoddard.so
 
-      - name: Update main.py to load libgoddard.so from src/jniLibs
+          cp flet_app/src/jniLibs/arm64-v8a/libgoddard.so flet_app/libgoddard.so
+
+      - name: Update main.py and pyproject.toml for Serious Python
         run: |
           python3 - << 'EOF'
           import os, textwrap
 
-          os.makedirs("flet_app/src", exist_ok=True)
-          with open("flet_app/src/main.py", "w") as f:
-              f.write(textwrap.dedent("""\
+          app_code = textwrap.dedent("""\
               import asyncio
               import base64
               import ctypes
@@ -77,9 +77,12 @@ jobs:
               WIDTH, HEIGHT = 320, 240
 
               here = os.path.dirname(os.path.abspath(__file__))
-              so_path = os.path.join(here, "jniLibs", "arm64-v8a", "libgoddard.so")
-              if not os.path.exists(so_path):
-                  so_path = "libgoddard.so"
+              candidates = [
+                  os.path.join(here, "libgoddard.so"),
+                  os.path.join(here, "jniLibs", "arm64-v8a", "libgoddard.so"),
+                  "libgoddard.so",
+              ]
+              so_path = next((p for p in candidates if os.path.exists(p)), "libgoddard.so")
 
               gd = ctypes.CDLL(so_path)
               gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -187,6 +190,34 @@ jobs:
                   page.run_task(render_loop)
 
               ft.app(target=main)
+          """)
+
+          with open("flet_app/main.py", "w") as f:
+              f.write(app_code)
+          os.makedirs("flet_app/src", exist_ok=True)
+          with open("flet_app/src/main.py", "w") as f:
+              f.write(app_code)
+
+          with open("flet_app/pyproject.toml", "w") as f:
+              f.write(textwrap.dedent("""\
+              [project]
+              name = "sm64-mario-head"
+              version = "0.1.0"
+              description = "SM64 Goddard Mario Head in Flet"
+              requires-python = ">=3.10"
+              dependencies = [
+                  "flet>=0.25.0",
+                  "pillow>=10.0.0",
+              ]
+
+              [tool.flet]
+              org = "com.segoexavi"
+              product = "SM64 Mario Head"
+
+              [tool.flet.android]
+              extra_gradle_lines = [
+                  "android.sourceSets.main.jniLibs.srcDirs += ['src/jniLibs']"
+              ]
               """))
           EOF
 
