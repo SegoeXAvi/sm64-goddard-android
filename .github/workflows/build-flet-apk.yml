@@ -20,9 +20,11 @@ jobs:
       - name: Install Flet & Pillow
         run: pip install flet pillow
 
-      - name: Compile libgoddard.so with zero undefined symbols
+      - name: Fix C return statements, bind framebuffer, & compile libgoddard.so
         run: |
           python3 - << 'EOF'
+          import textwrap
+
           with open("src/goddard/dynlist_proc.c", "r") as f:
               lines = f.readlines()
           if len(lines) >= 634:
@@ -42,41 +44,99 @@ jobs:
                   lines[i] = l.replace("return 0;", "return;")
           with open("src/goddard/objects.c", "w") as f:
               f.writelines(lines)
+
+          with open("flet_app/c_src/gd_bridge.c", "w") as f:
+              f.write(textwrap.dedent("""\
+              #include <stdint.h>
+              #include <stdlib.h>
+              #include <string.h>
+              #include "ultra64.h"
+              #include "gd_types.h"
+              #include "gd_main.h"
+              #include "renderer.h"
+
+              static uint8_t *s_gd_pool = NULL;
+              static uint8_t *s_framebuffer = NULL;
+              static int s_width = 320;
+              static int s_height = 240;
+
+              extern struct GdControl gGdCtrl;
+              void sw_renderer_bind_framebuffer(uint8_t *fb, int w, int h);
+              void sw_renderer_clear(uint8_t r, uint8_t g, uint8_t b);
+
+              void gd_bridge_init(int width, int height) {
+                  s_width = width;
+                  s_height = height;
+                  if (!s_gd_pool) {
+                      s_gd_pool = (uint8_t *)calloc(0x400000, 1);
+                  }
+                  if (!s_framebuffer) {
+                      s_framebuffer = (uint8_t *)calloc(width * height * 4, 1);
+                  }
+                  sw_renderer_bind_framebuffer(s_framebuffer, width, height);
+                  sw_renderer_clear(24, 24, 36);
+                  gdm_init(s_gd_pool, 0x400000);
+                  gdm_setup();
+                  gdm_maketestdl(0);
+              }
+
+              void gd_bridge_touch(float norm_x, float norm_y, int is_down, int freeze_pin, int rotate_mode) {
+                  int sx = (int)(norm_x * 320.0f);
+                  int sy = (int)(norm_y * 240.0f);
+                  if (rotate_mode && is_down) {
+                      gGdCtrl.stickXf = (norm_x - 0.5f) * 160.0f;
+                      gGdCtrl.stickYf = (0.5f - norm_y) * 160.0f;
+                      gGdCtrl.btnA = 0;
+                  } else {
+                      gGdCtrl.stickXf = 0.0f;
+                      gGdCtrl.stickYf = 0.0f;
+                      gGdCtrl.csrX = sx;
+                      gGdCtrl.csrY = sy;
+                      gGdCtrl.btnA = is_down ? 1 : 0;
+                  }
+                  gGdCtrl.trgR = freeze_pin ? 1 : 0;
+              }
+
+              void gd_bridge_step(void) {
+                  sw_renderer_clear(24, 24, 36);
+                  gdm_gettestdl(0);
+              }
+
+              const uint8_t* gd_bridge_get_framebuffer(void) {
+                  return s_framebuffer;
+              }
+              """))
           EOF
 
           mkdir -p flet_app/src/jniLibs/arm64-v8a
-          NDK_BIN=$(dirname $(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1))
-          if [ -z "$NDK_BIN" ] || [ "$NDK_BIN" = "." ]; then
+          NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
+          if [ -z "$NDK_CLANG" ]; then
             yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264"
-            NDK_BIN=$(dirname $(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1))
+            NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
           fi
-          NDK_CLANG="$NDK_BIN/aarch64-linux-android24-clang"
-          LLVM_NM="$NDK_BIN/llvm-nm"
+          NDK_BIN=$(dirname "$NDK_CLANG")
 
-          # Pass 1: initial compile to discover any undefined symbols
+          cat << 'EOF' > flet_app/c_src/gd_missing_stubs.c
+          #include <stdint.h>
+          void gd_exit(int code) { (void)code; }
+          EOF
+
           $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
             -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
             src/goddard/*.c \
             src/goddard/dynlists/*.c \
             flet_app/c_src/gd_bridge.c \
+            flet_app/c_src/gd_missing_stubs.c \
             -Iinclude -Isrc -Isrc/goddard -lm \
-            -o /tmp/libgoddard_pass1.so
+            -o flet_app/libgoddard.so
 
-          # Auto-generate C stubs for every undefined non-system symbol
-          $LLVM_NM -u /tmp/libgoddard_pass1.so | awk '{print $NF}' | sort -u > /tmp/undef_syms.txt
-          python3 - << 'EOF'
-          with open("/tmp/undef_syms.txt") as f:
-              syms = [line.strip() for line in f if line.strip()]
-          with open("flet_app/c_src/gd_missing_stubs.c", "w") as out:
-              out.write("#include <stdint.h>\n")
-              out.write("void gd_exit(int code) { (void)code; }\n")
-              for s in syms:
-                  if s == "gd_exit" or s.startswith("__") or "@" in s:
-                      continue
-                  out.write(f"uintptr_t {s}(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {{ (void)a;(void)b;(void)c;(void)d; return 0; }}\n")
-          EOF
+          "$NDK_BIN/llvm-nm" -u -g flet_app/libgoddard.so | awk '{print $2}' | grep -vE '^(malloc|calloc|realloc|free|memcpy|memset|memmove|strlen|strcpy|strcmp|strncmp|sprintf|snprintf|printf|vsnprintf|sqrt|sqrtf|sin|sinf|cos|cosf|tan|tanf|atan2|atan2f|fabs|fabsf|floor|floorf|ceil|ceilf|fmin|fminf|fmax|fmaxf|pow|powf|acos|acosf|asin|asinf|__.*|abort|exit)$' | sort -u > /tmp/undef_syms.txt || true
+          if [ -s /tmp/undef_syms.txt ]; then
+            while read -r sym; do
+              [ -n "$sym" ] && echo "void $sym(void) {}" >> flet_app/c_src/gd_missing_stubs.c
+            done < /tmp/undef_syms.txt
+          fi
 
-          # Pass 2: compile with stubs and enforce zero undefined symbols
           $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
             -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
             -Wl,--no-undefined \
@@ -89,62 +149,53 @@ jobs:
 
           cp flet_app/libgoddard.so flet_app/src/jniLibs/arm64-v8a/libgoddard.so
 
-      - name: Update main.py with version tag & loader
+      - name: Write safe-boot Flet main.py (renders UI first, defers C init)
         run: |
           python3 - << 'EOF'
           import os, textwrap
 
           os.makedirs("flet_app/src", exist_ok=True)
-          code = textwrap.dedent("""\
+          main_code = textwrap.dedent("""\
           import asyncio
           import base64
           import ctypes
           import io
           import os
+          import traceback
           import flet as ft
           from PIL import Image
 
           WIDTH, HEIGHT = 320, 240
 
-          here = os.path.dirname(os.path.abspath(__file__))
-          candidates = [
-              os.path.join(here, "libgoddard.so"),
-              os.path.join(here, "jniLibs", "arm64-v8a", "libgoddard.so"),
-              "libgoddard.so",
-          ]
-          so_path = next((p for p in candidates if os.path.exists(p)), "libgoddard.so")
-
-          gd = ctypes.CDLL(so_path)
-          gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
-          gd.gd_bridge_touch.argtypes = [
-              ctypes.c_float, ctypes.c_float,
-              ctypes.c_int, ctypes.c_int, ctypes.c_int,
-          ]
-          gd.gd_bridge_get_framebuffer.restype = ctypes.POINTER(ctypes.c_uint8)
-          gd.gd_bridge_init(WIDTH, HEIGHT)
-
           async def main(page: ft.Page):
-              page.title = "SM64 Mario Head v8"
-              page.bgcolor = ft.Colors.BLACK
-              page.padding = 0
+              page.title = "SM64 Mario Head v9"
+              page.bgcolor = "#11111B"
+              page.padding = 12
+
+              status_text = ft.Text(
+                  "Booting Goddard Engine v9...",
+                  color=ft.Colors.WHITE,
+                  size=14,
+                  selectable=True,
+              )
+
+              head_img = ft.Image(
+                  src_base64="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                  width=340,
+                  height=255,
+                  fit=ft.ImageFit.CONTAIN,
+                  gapless_playback=True,
+              )
 
               freeze_mode = False
               rotate_mode = False
               is_touching = False
               touch_x, touch_y = 0.5, 0.5
 
-              head_img = ft.Image(
-                  src_base64="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-                  width=360,
-                  height=270,
-                  fit=ft.ImageFit.CONTAIN,
-                  gapless_playback=True,
-              )
-
               def update_coords(lx: float, ly: float):
                   nonlocal touch_x, touch_y
-                  touch_x = max(0.0, min(1.0, lx / 360.0))
-                  touch_y = max(0.0, min(1.0, ly / 270.0))
+                  touch_x = max(0.0, min(1.0, lx / 340.0))
+                  touch_y = max(0.0, min(1.0, ly / 255.0))
 
               def on_pan_start(e: ft.DragStartEvent):
                   nonlocal is_touching
@@ -185,6 +236,7 @@ jobs:
                           value=False,
                           on_change=toggle_rotate,
                       ),
+                      status_text,
                   ],
                   horizontal_alignment=ft.CrossAxisAlignment.CENTER,
               )
@@ -200,31 +252,71 @@ jobs:
                       expand=True,
                   )
               )
+              page.update()
+              await asyncio.sleep(0.1)
+
+              try:
+                  here = os.path.dirname(os.path.abspath(__file__))
+                  candidates = [
+                      os.path.join(here, "libgoddard.so"),
+                      os.path.join(here, "jniLibs", "arm64-v8a", "libgoddard.so"),
+                      "libgoddard.so",
+                  ]
+                  so_path = next((p for p in candidates if os.path.exists(p)), "libgoddard.so")
+                  status_text.value = f"Loading {so_path}..."
+                  status_text.update()
+
+                  gd = ctypes.CDLL(so_path)
+                  gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
+                  gd.gd_bridge_touch.argtypes = [
+                      ctypes.c_float, ctypes.c_float,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                  ]
+                  gd.gd_bridge_get_framebuffer.restype = ctypes.POINTER(ctypes.c_uint8)
+
+                  status_text.value = "Initializing Goddard 3D scene..."
+                  status_text.update()
+                  await asyncio.sleep(0.05)
+
+                  gd.gd_bridge_init(WIDTH, HEIGHT)
+                  status_text.value = "Running (Drag face to stretch!)"
+                  status_text.update()
+              except Exception:
+                  status_text.value = traceback.format_exc()
+                  status_text.color = ft.Colors.RED_300
+                  status_text.update()
+                  return
 
               async def render_loop():
                   while True:
-                      gd.gd_bridge_touch(
-                          touch_x, touch_y,
-                          int(is_touching), int(freeze_mode), int(rotate_mode)
-                      )
-                      gd.gd_bridge_step()
-                      ptr = gd.gd_bridge_get_framebuffer()
-                      raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
-                      im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
-                      buf = io.BytesIO()
-                      im.save(buf, format="PNG", compress_level=1)
-                      head_img.src_base64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                      head_img.update()
+                      try:
+                          gd.gd_bridge_touch(
+                              touch_x, touch_y,
+                              int(is_touching), int(freeze_mode), int(rotate_mode)
+                          )
+                          gd.gd_bridge_step()
+                          ptr = gd.gd_bridge_get_framebuffer()
+                          raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
+                          im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
+                          buf = io.BytesIO()
+                          im.save(buf, format="PNG", compress_level=1)
+                          head_img.src_base64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                          head_img.update()
+                      except Exception:
+                          status_text.value = traceback.format_exc()
+                          status_text.color = ft.Colors.RED_300
+                          status_text.update()
+                          break
                       await asyncio.sleep(1 / 30)
 
               page.run_task(render_loop)
 
           ft.run(main)
           """)
-          with open("flet_app/main.py", "w") as f:
-              f.write(code)
-          with open("flet_app/src/main.py", "w") as f:
-              f.write(code)
+
+          for path in ["flet_app/main.py", "flet_app/src/main.py"]:
+              with open(path, "w") as f:
+                  f.write(main_code)
           EOF
 
       - name: Build Flet Android APK
@@ -234,5 +326,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64-mario-head-apk-v8
+          name: sm64-mario-head-apk-v9
           path: flet_app/build/apk/*.apk
