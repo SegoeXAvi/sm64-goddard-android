@@ -17,17 +17,17 @@ jobs:
         run: |
           rm -rf src/game src/engine src/audio src/buffers src/menu \
                  levels actors textures sound bin data tools enhancements \
-                 android lib asm include/libc
-          rm -f Makefile* getSDL.sh *.sh *.md
+                 android lib asm include/libc SDL assets doxygen text
+          rm -f Makefile* getSDL.sh *.sh *.md *.MD *.png *.py *.txt *.json \
+                *.pem *.pk8 *.ld *.sha1 Android.mk Dockerfile Doxyfile Jenkinsfile
 
-      - name: Generate Flet app, C bridge, & build workflow
+      - name: Generate Flet app & C bridge
         run: |
           python3 - << 'EOF'
           import os, textwrap
 
           os.makedirs("flet_app/c_src", exist_ok=True)
           os.makedirs("flet_app/jniLibs/arm64-v8a", exist_ok=True)
-          os.makedirs(".github/workflows", exist_ok=True)
 
           # 1. Create C Bridge (gd_bridge.c)
           with open("flet_app/c_src/gd_bridge.c", "w") as f:
@@ -218,54 +218,12 @@ jobs:
                   "android.sourceSets.main.jniLibs.srcDirs += ['jniLibs']"
               ]
               """))
-
-          # 4. Create APK Build Workflow
-          with open(".github/workflows/build-flet-apk.yml", "w") as f:
-              f.write(textwrap.dedent("""\
-              name: Build Goddard Flet APK
-
-              on:
-                push:
-                  branches: [ main, master ]
-                workflow_dispatch:
-
-              jobs:
-                build:
-                  runs-on: ubuntu-latest
-                  steps:
-                    - uses: actions/checkout@v4
-                    - uses: actions/setup-python@v5
-                      with:
-                        python-version: '3.11'
-                    - uses: subosito/flutter-action@v2
-                      with:
-                        flutter-version: '3.24.0'
-                        channel: 'stable'
-                    - run: pip install flet pillow
-                    - name: Compile libgoddard.so
-                      run: |
-                        mkdir -p flet_app/jniLibs/arm64-v8a
-                        NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
-                        $NDK_CLANG -shared -fPIC -O2 \\
-                          src/goddard/*.c \\
-                          src/goddard/dynlists/*.c \\
-                          flet_app/c_src/gd_bridge.c \\
-                          -Iinclude -Isrc -lm \\
-                          -o flet_app/jniLibs/arm64-v8a/libgoddard.so
-                    - name: Build Flet APK
-                      working-directory: flet_app
-                      run: flet build apk --arch arm64-v8a
-                    - uses: actions/upload-artifact@v4
-                      with:
-                        name: sm64-mario-head-apk
-                        path: flet_app/build/apk/*.apk
-              """))
           EOF
 
       - name: Commit stripped & scaffolded repo
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@github.com"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "Strip SM64 game files and scaffold Flet Goddard app"
           git push
