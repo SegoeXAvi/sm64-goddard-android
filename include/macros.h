@@ -1,3 +1,6 @@
+#ifndef NON_MATCHING
+#define NON_MATCHING 1
+#endif
 #ifndef MACROS_H
 #define MACROS_H
 

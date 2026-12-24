@@ -9,6 +9,9 @@
 #include "objects.h"
 #include "renderer.h"
 
+extern struct ObjView *gGdViews;
+extern void draw_shape(struct ObjShape *shape);
+
 static uint8_t *s_fb = NULL;
 static float   *s_zbuf = NULL;
 static int      s_w = 320;
@@ -33,9 +36,10 @@ void sw_renderer_bind_framebuffer(uint8_t *fb, int w, int h) {
 }
 
 void sw_renderer_clear(uint8_t r, uint8_t g, uint8_t b) {
+    int i, count;
     if (!s_fb || !s_zbuf) return;
-    int count = s_w * s_h;
-    for (int i = 0; i < count; i++) {
+    count = s_w * s_h;
+    for (i = 0; i < count; i++) {
         s_fb[i * 4 + 0] = r;
         s_fb[i * 4 + 1] = g;
         s_fb[i * 4 + 2] = b;
@@ -45,17 +49,18 @@ void sw_renderer_clear(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 static void update_mvp(void) {
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
+    int i, j, k;
+    for (i = 0; i < 4; i++) {
+        for (j = 0; j < 4; j++) {
             s_mvp[i][j] = 0.0f;
-            for (int k = 0; k < 4; k++) {
+            for (k = 0; k < 4; k++) {
                 s_mvp[i][j] += s_modelview[i][k] * s_proj[k][j];
             }
         }
     }
 }
 
-static inline float edge_fn(float ax, float ay, float bx, float by, float cx, float cy) {
+static float edge_fn(float ax, float ay, float bx, float by, float cx, float cy) {
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
@@ -64,8 +69,10 @@ void sw_renderer_draw_tri(
     float x1, float y1, float z1, uint8_t r1, uint8_t g1, uint8_t b1,
     float x2, float y2, float z2, uint8_t r2, uint8_t g2, uint8_t b2
 ) {
+    float area, inv_area;
+    int minX, maxX, minY, maxY, py, px;
     if (!s_fb || !s_zbuf) return;
-    float area = edge_fn(x0, y0, x1, y1, x2, y2);
+    area = edge_fn(x0, y0, x1, y1, x2, y2);
     if (fabsf(area) < 1e-4f) return;
     if (area < 0.0f) {
         float tx = x1, ty = y1, tz = z1;
@@ -75,25 +82,27 @@ void sw_renderer_draw_tri(
         area = -area;
     }
 
-    int minX = (int)fmaxf(0.0f, floorf(fminf(x0, fminf(x1, x2))));
-    int maxX = (int)fminf((float)(s_w - 1), ceilf(fmaxf(x0, fmaxf(x1, x2))));
-    int minY = (int)fmaxf(0.0f, floorf(fminf(y0, fminf(y1, y2))));
-    int maxY = (int)fminf((float)(s_h - 1), ceilf(fmaxf(y0, fmaxf(y1, y2))));
+    minX = (int)fmaxf(0.0f, floorf(fminf(x0, fminf(x1, x2))));
+    maxX = (int)fminf((float)(s_w - 1), ceilf(fmaxf(x0, fmaxf(x1, x2))));
+    minY = (int)fmaxf(0.0f, floorf(fminf(y0, fminf(y1, y2))));
+    maxY = (int)fminf((float)(s_h - 1), ceilf(fmaxf(y0, fmaxf(y1, y2))));
 
-    float inv_area = 1.0f / area;
-    for (int py = minY; py <= maxY; py++) {
+    inv_area = 1.0f / area;
+    for (py = minY; py <= maxY; py++) {
         float cy = py + 0.5f;
-        for (int px = minX; px <= maxX; px++) {
+        for (px = minX; px <= maxX; px++) {
             float cx = px + 0.5f;
             float w0 = edge_fn(x1, y1, x2, y2, cx, cy);
             float w1 = edge_fn(x2, y2, x0, y0, cx, cy);
             float w2 = edge_fn(x0, y0, x1, y1, cx, cy);
             if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                float z;
+                int idx;
                 w0 *= inv_area;
                 w1 *= inv_area;
                 w2 *= inv_area;
-                float z = w0 * z0 + w1 * z1 + w2 * z2;
-                int idx = py * s_w + px;
+                z = w0 * z0 + w1 * z1 + w2 * z2;
+                idx = py * s_w + px;
                 if (z < s_zbuf[idx]) {
                     s_zbuf[idx] = z;
                     s_fb[idx * 4 + 0] = (uint8_t)(w0 * r0 + w1 * r1 + w2 * r2);
@@ -114,35 +123,36 @@ static void project_vertex(const struct GdVec3f *pos, const struct GdVec3f *norm
     float cy = x * s_mvp[0][1] + y * s_mvp[1][1] + z * s_mvp[2][1] + s_mvp[3][1];
     float cz = x * s_mvp[0][2] + y * s_mvp[1][2] + z * s_mvp[2][2] + s_mvp[3][2];
     float cw = x * s_mvp[0][3] + y * s_mvp[1][3] + z * s_mvp[2][3] + s_mvp[3][3];
+    float invw, ndcx, ndcy, shade, r, g, b;
     if (fabsf(cw) < 1e-5f) cw = (cw < 0.0f) ? -1e-5f : 1e-5f;
-    float invw = 1.0f / cw;
-    float ndcx = cx * invw;
-    float ndcy = cy * invw;
+    invw = 1.0f / cw;
+    ndcx = cx * invw;
+    ndcy = cy * invw;
     *sx = (ndcx * 0.5f + 0.5f) * (float)s_w;
     *sy = (0.5f - ndcy * 0.5f) * (float)s_h;
     *sz = cz * invw;
 
-    float shade = 0.75f;
+    shade = 0.75f;
     if (norm) {
         float nx = norm->x * s_modelview[0][0] + norm->y * s_modelview[1][0] + norm->z * s_modelview[2][0];
         float ny = norm->x * s_modelview[0][1] + norm->y * s_modelview[1][1] + norm->z * s_modelview[2][1];
         float nz = norm->x * s_modelview[0][2] + norm->y * s_modelview[1][2] + norm->z * s_modelview[2][2];
         float len = sqrtf(nx * nx + ny * ny + nz * nz);
         if (len > 1e-5f) {
+            float dot;
             nx /= len; ny /= len; nz /= len;
-            float dot = nx * s_light_dir.x + ny * s_light_dir.y + nz * s_light_dir.z;
+            dot = nx * s_light_dir.x + ny * s_light_dir.y + nz * s_light_dir.z;
             shade = 0.35f + 0.65f * fmaxf(0.0f, dot);
         }
     }
-    float r = fminf(1.0f, s_cur_color.r * shade);
-    float g = fminf(1.0f, s_cur_color.g * shade);
-    float b = fminf(1.0f, s_cur_color.b * shade);
+    r = fminf(1.0f, s_cur_color.r * shade);
+    g = fminf(1.0f, s_cur_color.g * shade);
+    b = fminf(1.0f, s_cur_color.b * shade);
     *cr = (uint8_t)(r * 255.0f);
     *cg = (uint8_t)(g * 255.0f);
     *cb = (uint8_t)(b * 255.0f);
 }
 
-/* Goddard Renderer API implementations */
 u32 gd_new_view(struct ObjView *view) { (void)view; return s_alloc_dl_id++; }
 void gd_draw_rect(f32 ulx, f32 uly, f32 lrx, f32 lry) {
     sw_renderer_draw_tri(ulx, uly, 0.0f, 255, 255, 255, lrx, uly, 0.0f, 255, 255, 255, lrx, lry, 0.0f, 255, 255, 255);
@@ -167,8 +177,10 @@ void add_tri_to_dl(f32 x1, f32 y1, f32 z1, f32 x2, f32 y2, f32 z2, f32 x3, f32 y
     sw_renderer_draw_tri(sx0, sy0, sz0, r0, g0, b0, sx1, sy1, sz1, r1, g1, b1, sx2, sy2, sz2, r2, g2, b2);
 }
 void func_8019F258(f32 x, f32 y, f32 z) { (void)x; (void)y; (void)z; }
-void func_8019F2C4(f32 x, f32 y, f32 z) { (void)x; (void)y; (void)z; }
-void func_8019F318(struct ObjCamera *cam) { (void)cam; }
+void func_8019F2C4(f32 arg0, s8 arg1) { (void)arg0; (void)arg1; }
+void func_8019F318(struct ObjCamera *cam, f32 arg1, f32 arg2, f32 arg3, f32 arg4, f32 arg5, f32 arg6, f32 arg7) {
+    (void)cam; (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6; (void)arg7;
+}
 void check_tri_display(s32 vtxcount) { (void)vtxcount; }
 Vtx *make_vtx_if_new(f32 x, f32 y, f32 z, f32 alpha) { (void)x; (void)y; (void)z; (void)alpha; return NULL; }
 void func_8019FEF0(void) {}
@@ -188,12 +200,13 @@ void gd_load_mtx(Mat4f *mtx) {
     update_mvp();
 }
 void gd_mult_mtx(Mat4f *mtx) {
-    if (!mtx) return;
+    int i, j, k;
     float res[4][4];
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
+    if (!mtx) return;
+    for (i = 0; i < 4; i++) {
+        for (j = 0; j < 4; j++) {
             res[i][j] = 0.0f;
-            for (int k = 0; k < 4; k++) {
+            for (k = 0; k < 4; k++) {
                 res[i][j] += (*mtx)[i][k] * s_modelview[k][j];
             }
         }
@@ -229,10 +242,12 @@ void gdm_init(void *blockpool, u32 size) {
     gd_init();
 }
 void gdm_setup(void) {
-    init_pick_buf();
+    static s16 s_pick_buf[2048];
+    init_pick_buf(s_pick_buf, 2048);
     load_shapes2();
 }
-Gfx *gdm_gettestdl(s32 id) {
+void update_view(struct ObjView *view);
+void *gdm_gettestdl(s32 id) {
     (void)id;
     update_view(gGdViews);
     return NULL;
@@ -254,15 +269,17 @@ void draw_shape_2d(struct ObjShape *shape, s32 flag, f32 x, f32 y, f32 z) {
     (void)shape; (void)flag; (void)x; (void)y; (void)z;
 }
 void draw_face(struct ObjFace *face) {
+    s32 i;
+    struct ObjVertex *v0;
     if (!face || face->vtxCount < 3) return;
-    struct ObjVertex *v0 = face->vertices[0];
+    v0 = face->vertices[0];
     if (!v0) return;
-    for (s32 i = 1; i + 1 < face->vtxCount; i++) {
+    for (i = 1; i + 1 < face->vtxCount; i++) {
         struct ObjVertex *v1 = face->vertices[i];
         struct ObjVertex *v2 = face->vertices[i + 1];
-        if (!v1 || !v2) continue;
         float sx0, sy0, sz0, sx1, sy1, sz1, sx2, sy2, sz2;
         uint8_t r0, g0, b0, r1, g1, b1, r2, g2, b2;
+        if (!v1 || !v2) continue;
         project_vertex(&v0->pos, &v0->normal, &sx0, &sy0, &sz0, &r0, &g0, &b0);
         project_vertex(&v1->pos, &v1->normal, &sx1, &sy1, &sz1, &r1, &g1, &b1);
         project_vertex(&v2->pos, &v2->normal, &sx2, &sy2, &sz2, &r2, &g2, &b2);
@@ -279,7 +296,7 @@ void draw_net(struct ObjNet *net) { (void)net; }
 void draw_gadget(struct ObjGadget *gdg) { (void)gdg; }
 void draw_camera(struct ObjCamera *cam) { (void)cam; }
 void draw_light(struct ObjLight *light) {
-    if (light) s_light_dir = light->direction;
+    if (light) s_light_dir = light->pos;
 }
 void draw_particle(struct ObjParticle *ptc) { (void)ptc; }
 void draw_bone(struct ObjBone *bone) { (void)bone; }
