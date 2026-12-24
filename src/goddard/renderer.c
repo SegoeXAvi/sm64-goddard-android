@@ -7,10 +7,10 @@
 #include "gd_main.h"
 #include "gd_memory.h"
 #include "objects.h"
+#include "draw_objects.h"
 #include "renderer.h"
 
 extern struct ObjView *gGdViews;
-extern void draw_shape(struct ObjShape *shape);
 
 static uint8_t *s_fb = NULL;
 static float   *s_zbuf = NULL;
@@ -246,7 +246,6 @@ void gdm_setup(void) {
     init_pick_buf(s_pick_buf, 2048);
     load_shapes2();
 }
-void update_view(struct ObjView *view);
 void *gdm_gettestdl(s32 id) {
     (void)id;
     update_view(gGdViews);
@@ -265,64 +264,4 @@ void draw_indexed_dl(s32 dlNum, s32 gfxIdx) { (void)dlNum; (void)gfxIdx; }
 void branch_cur_dl_to_num(s32 dlNum) { (void)dlNum; }
 void setup_stars(void) {}
 void setup_timers(void) {}
-void draw_shape_2d(struct ObjShape *shape, s32 flag, f32 x, f32 y, f32 z) {
-    (void)shape; (void)flag; (void)x; (void)y; (void)z;
-}
-void draw_face(struct ObjFace *face) {
-    s32 i;
-    struct ObjVertex *v0;
-    if (!face || face->vtxCount < 3) return;
-    v0 = face->vertices[0];
-    if (!v0) return;
-    for (i = 1; i + 1 < face->vtxCount; i++) {
-        struct ObjVertex *v1 = face->vertices[i];
-        struct ObjVertex *v2 = face->vertices[i + 1];
-        float sx0, sy0, sz0, sx1, sy1, sz1, sx2, sy2, sz2;
-        uint8_t r0, g0, b0, r1, g1, b1, r2, g2, b2;
-        if (!v1 || !v2) continue;
-        project_vertex(&v0->pos, &v0->normal, &sx0, &sy0, &sz0, &r0, &g0, &b0);
-        project_vertex(&v1->pos, &v1->normal, &sx1, &sy1, &sz1, &r1, &g1, &b1);
-        project_vertex(&v2->pos, &v2->normal, &sx2, &sy2, &sz2, &r2, &g2, &b2);
-        sw_renderer_draw_tri(sx0, sy0, sz0, r0, g0, b0,
-                             sx1, sy1, sz1, r1, g1, b1,
-                             sx2, sy2, sz2, r2, g2, b2);
-    }
-}
-void draw_material(struct ObjMaterial *mtl) {
-    if (mtl) s_cur_color = mtl->Kd;
-}
-void draw_label(struct ObjLabel *label) { (void)label; }
-void draw_net(struct ObjNet *net) { (void)net; }
-void draw_gadget(struct ObjGadget *gdg) { (void)gdg; }
-void draw_camera(struct ObjCamera *cam) { (void)cam; }
-void draw_light(struct ObjLight *light) {
-    (void)light;
-}
-void draw_particle(struct ObjParticle *ptc) { (void)ptc; }
-void draw_bone(struct ObjBone *bone) { (void)bone; }
-void draw_joint(struct ObjJoint *joint) { (void)joint; }
-void draw_group(struct ObjGroup *grp) {
-    if (!grp) return;
-    apply_to_obj_types_in_group(OBJ_TYPE_ALL, (applyproc_t)draw_shape, grp);
-}
-void draw_plane(struct ObjPlane *plane) { (void)plane; }
-void apply_obj_draw_fn(struct GdObj *obj) {
-    if (!obj) return;
-    switch (obj->type) {
-        case OBJ_TYPE_FACES:     draw_face((struct ObjFace *)obj); break;
-        case OBJ_TYPE_MATERIALS: draw_material((struct ObjMaterial *)obj); break;
-        case OBJ_TYPE_LIGHTS:    draw_light((struct ObjLight *)obj); break;
-        case OBJ_TYPE_GROUPS:    draw_group((struct ObjGroup *)obj); break;
-        default: break;
-    }
-}
-void create_gddl_for_shapes(struct ObjGroup *grp) { (void)grp; }
-void map_face_materials(struct ObjGroup *faces, struct ObjGroup *mtls) { (void)faces; (void)mtls; }
-void map_vertices(struct ObjGroup *faces, struct ObjGroup *verts) { (void)faces; (void)verts; }
-void update_view(struct ObjView *view) {
-    if (!view) return;
-    if (view->components) {
-        apply_to_obj_types_in_group(OBJ_TYPE_ALL, (applyproc_t)apply_obj_draw_fn, view->components);
-    }
-}
 void play_sound(s32 soundBits, f32 *pos) { (void)soundBits; (void)pos; }
