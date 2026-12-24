@@ -1,0 +1,271 @@
+name: Auto-Setup Goddard Flet Repo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  setup-repo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Strip unused SM64 game & SDL files
+        run: |
+          rm -rf src/game src/engine src/audio src/buffers src/menu \
+                 levels actors textures sound bin data tools enhancements \
+                 android lib asm include/libc
+          rm -f Makefile* getSDL.sh *.sh *.md
+
+      - name: Generate Flet app, C bridge, & build workflow
+        run: |
+          python3 - << 'EOF'
+          import os, textwrap
+
+          os.makedirs("flet_app/c_src", exist_ok=True)
+          os.makedirs("flet_app/jniLibs/arm64-v8a", exist_ok=True)
+          os.makedirs(".github/workflows", exist_ok=True)
+
+          # 1. Create C Bridge (gd_bridge.c)
+          with open("flet_app/c_src/gd_bridge.c", "w") as f:
+              f.write(textwrap.dedent("""\
+              #include <stdint.h>
+              #include <stdlib.h>
+              #include <string.h>
+              #include "goddard/gd_main.h"
+              #include "goddard/renderer.h"
+
+              static uint8_t *s_gd_pool = NULL;
+              static uint8_t *s_framebuffer = NULL;
+              static int s_width = 320;
+              static int s_height = 240;
+
+              extern struct GdControl gGdCtrl;
+
+              void gd_bridge_init(int width, int height) {
+                  s_width = width;
+                  s_height = height;
+                  if (!s_gd_pool) {
+                      s_gd_pool = (uint8_t *)malloc(0x200000);
+                  }
+                  if (!s_framebuffer) {
+                      s_framebuffer = (uint8_t *)calloc(width * height * 4, 1);
+                  }
+                  gdm_init(s_gd_pool, 0x200000);
+                  gdm_setup();
+                  gdm_maketestdl(0);
+              }
+
+              void gd_bridge_touch(float norm_x, float norm_y, int is_down, int freeze_pin, int rotate_mode) {
+                  int sx = (int)(norm_x * 320.0f);
+                  int sy = (int)(norm_y * 240.0f);
+                  if (rotate_mode && is_down) {
+                      gGdCtrl.stickXf = (norm_x - 0.5f) * 160.0f;
+                      gGdCtrl.stickYf = (0.5f - norm_y) * 160.0f;
+                      gGdCtrl.btnA = 0;
+                  } else {
+                      gGdCtrl.stickXf = 0.0f;
+                      gGdCtrl.stickYf = 0.0f;
+                      gGdCtrl.csrX = sx;
+                      gGdCtrl.csrY = sy;
+                      gGdCtrl.btnA = is_down ? 1 : 0;
+                  }
+                  gGdCtrl.trgR = freeze_pin ? 1 : 0;
+              }
+
+              void gd_bridge_step(void) {
+                  gdm_gettestdl(0);
+              }
+
+              const uint8_t* gd_bridge_get_framebuffer(void) {
+                  return s_framebuffer;
+              }
+              """))
+
+          # 2. Create Flet UI (main.py)
+          with open("flet_app/main.py", "w") as f:
+              f.write(textwrap.dedent("""\
+              import asyncio
+              import base64
+              import ctypes
+              import io
+              import flet as ft
+              from PIL import Image
+
+              WIDTH, HEIGHT = 320, 240
+
+              gd = ctypes.CDLL("libgoddard.so")
+              gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
+              gd.gd_bridge_touch.argtypes = [
+                  ctypes.c_float, ctypes.c_float,
+                  ctypes.c_int, ctypes.c_int, ctypes.c_int,
+              ]
+              gd.gd_bridge_get_framebuffer.restype = ctypes.POINTER(ctypes.c_uint8)
+              gd.gd_bridge_init(WIDTH, HEIGHT)
+
+              async def main(page: ft.Page):
+                  page.title = "SM64 Mario Head"
+                  page.bgcolor = ft.Colors.BLACK
+                  page.padding = 0
+
+                  state = {"freeze": False, "rotate": False}
+                  is_touching = False
+                  touch_x, touch_y = 0.5, 0.5
+
+                  head_img = ft.Image(
+                      src_base64="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                      width=360,
+                      height=270,
+                      fit=ft.ImageFit.CONTAIN,
+                      gapless_playback=True,
+                  )
+
+                  def update_coords(lx: float, ly: float):
+                      nonlocal touch_x, touch_y
+                      touch_x = max(0.0, min(1.0, lx / 360.0))
+                      touch_y = max(0.0, min(1.0, ly / 270.0))
+
+                  def on_pan_start(e: ft.DragStartEvent):
+                      nonlocal is_touching
+                      is_touching = True
+                      update_coords(e.local_x, e.local_y)
+
+                  def on_pan_update(e: ft.DragUpdateEvent):
+                      update_coords(e.local_x, e.local_y)
+
+                  def on_pan_end(e: ft.DragEndEvent):
+                      nonlocal is_touching
+                      is_touching = False
+
+                  canvas_area = ft.GestureDetector(
+                      content=head_img,
+                      on_pan_start=on_pan_start,
+                      on_pan_update=on_pan_update,
+                      on_pan_end=on_pan_end,
+                  )
+
+                  controls = ft.Column(
+                      [
+                          ft.Switch(
+                              label="Pin / Freeze Stretch (R)",
+                              value=False,
+                              on_change=lambda e: state.update(freeze=e.control.value),
+                          ),
+                          ft.Switch(
+                              label="Rotate Head Instead of Grab",
+                              value=False,
+                              on_change=lambda e: state.update(rotate=e.control.value),
+                          ),
+                      ],
+                      horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                  )
+
+                  page.add(
+                      ft.SafeArea(
+                          ft.Column(
+                              [canvas_area, controls],
+                              alignment=ft.MainAxisAlignment.CENTER,
+                              horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                              expand=True,
+                          ),
+                          expand=True,
+                      )
+                  )
+
+                  async def render_loop():
+                      while True:
+                          gd.gd_bridge_touch(
+                              touch_x, touch_y,
+                              int(is_touching), int(state["freeze"]), int(state["rotate"])
+                          )
+                          gd.gd_bridge_step()
+                          ptr = gd.gd_bridge_get_framebuffer()
+                          raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
+                          im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
+                          buf = io.BytesIO()
+                          im.save(buf, format="PNG", compress_level=1)
+                          head_img.src_base64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                          head_img.update()
+                          await asyncio.sleep(1 / 30)
+
+                  page.run_task(render_loop)
+
+              ft.app(target=main)
+              """))
+
+          # 3. Create pyproject.toml
+          with open("flet_app/pyproject.toml", "w") as f:
+              f.write(textwrap.dedent("""\
+              [project]
+              name = "sm64-mario-head"
+              version = "0.1.0"
+              description = "SM64 Goddard Mario Head in Flet"
+              requires-python = ">=3.10"
+              dependencies = [
+                  "flet>=0.25.0",
+                  "pillow>=10.0.0",
+              ]
+
+              [tool.flet]
+              org = "com.segoexavi"
+              product = "SM64 Mario Head"
+
+              [tool.flet.android]
+              extra_gradle_lines = [
+                  "android.sourceSets.main.jniLibs.srcDirs += ['jniLibs']"
+              ]
+              """))
+
+          # 4. Create APK Build Workflow
+          with open(".github/workflows/build-flet-apk.yml", "w") as f:
+              f.write(textwrap.dedent("""\
+              name: Build Goddard Flet APK
+
+              on:
+                push:
+                  branches: [ main, master ]
+                workflow_dispatch:
+
+              jobs:
+                build:
+                  runs-on: ubuntu-latest
+                  steps:
+                    - uses: actions/checkout@v4
+                    - uses: actions/setup-python@v5
+                      with:
+                        python-version: '3.11'
+                    - uses: subosito/flutter-action@v2
+                      with:
+                        flutter-version: '3.24.0'
+                        channel: 'stable'
+                    - run: pip install flet pillow
+                    - name: Compile libgoddard.so
+                      run: |
+                        mkdir -p flet_app/jniLibs/arm64-v8a
+                        NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
+                        $NDK_CLANG -shared -fPIC -O2 \\
+                          src/goddard/*.c \\
+                          src/goddard/dynlists/*.c \\
+                          flet_app/c_src/gd_bridge.c \\
+                          -Iinclude -Isrc -lm \\
+                          -o flet_app/jniLibs/arm64-v8a/libgoddard.so
+                    - name: Build Flet APK
+                      working-directory: flet_app
+                      run: flet build apk --arch arm64-v8a
+                    - uses: actions/upload-artifact@v4
+                      with:
+                        name: sm64-mario-head-apk
+                        path: flet_app/build/apk/*.apk
+              """))
+          EOF
+
+      - name: Commit stripped & scaffolded repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@github.com"
+          git add -A
+          git commit -m "Strip SM64 game files and scaffold Flet Goddard app"
+          git push
