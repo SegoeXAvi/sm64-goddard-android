@@ -22,19 +22,39 @@ jobs:
 
       - name: Compile libgoddard.so (arm64-v8a)
         run: |
-          mkdir -p flet_app/jniLibs/arm64-v8a
+          mkdir -p flet_app/src/jniLibs/arm64-v8a
           NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
           if [ -z "$NDK_CLANG" ]; then
             yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264"
             NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
           fi
           $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
-            -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
+            -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
             src/goddard/*.c \
             src/goddard/dynlists/*.c \
             flet_app/c_src/gd_bridge.c \
             -Iinclude -Isrc -Isrc/goddard -lm \
-            -o flet_app/jniLibs/arm64-v8a/libgoddard.so
+            -o flet_app/src/jniLibs/arm64-v8a/libgoddard.so
+
+      - name: Patch main.py to load libgoddard.so from app bundle
+        run: |
+          python3 - << 'EOF'
+          import os, textwrap
+
+          with open("flet_app/main.py", "r") as f:
+              code = f.read()
+
+          loader = textwrap.dedent("""\
+          import os
+          _here = os.path.dirname(os.path.abspath(__file__))
+          _bundled = os.path.join(_here, "jniLibs", "arm64-v8a", "libgoddard.so")
+          gd = ctypes.CDLL(_bundled if os.path.exists(_bundled) else "libgoddard.so")
+          """)
+
+          code = code.replace('gd = ctypes.CDLL("libgoddard.so")', loader)
+          with open("flet_app/main.py", "w") as f:
+              f.write(code)
+          EOF
 
       - name: Build Flet Android APK
         working-directory: flet_app
