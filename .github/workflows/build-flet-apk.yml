@@ -17,12 +17,6 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Set up Flutter & Android SDK
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.24.0'
-          channel: 'stable'
-
       - name: Install Flet & Pillow
         run: pip install flet pillow
 
@@ -44,7 +38,7 @@ jobs:
 
       - name: Build Flet Android APK
         working-directory: flet_app
-        run: flet build apk --arch arm64-v8a
+        run: flet build apk --arch arm64-v8a --yes
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
