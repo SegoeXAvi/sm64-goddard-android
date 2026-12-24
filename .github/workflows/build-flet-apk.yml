@@ -157,12 +157,9 @@ jobs:
 
           cp flet_app/libgoddard.so flet_app/src/jniLibs/arm64-v8a/libgoddard.so
 
-      - name: Update main.py for Flet 1.x fit="contain" and UI-first boot
+      - name: Update main.py for Flet 1.x and UI-first boot
         run: |
-          python3 - << 'EOF'
-          import os, textwrap
-
-          app_code = textwrap.dedent("""\
+          cat << 'EOF' > flet_app/main.py
           import asyncio
           import base64
           import ctypes
@@ -175,7 +172,7 @@ jobs:
           WIDTH, HEIGHT = 320, 240
 
           async def main(page: ft.Page):
-              page.title = "SM64 Mario Head v11"
+              page.title = "SM64 Mario Head v12"
               page.bgcolor = "#11111B"
               page.padding = 0
 
@@ -300,21 +297,15 @@ jobs:
                           head_img.update()
                           await asyncio.sleep(1 / 30)
                   except Exception as ex:
-                      status_text.value = f"Error: {ex}\n{traceback.format_exc()}"
+                      status_text.value = f"Error: {ex} | {traceback.format_exc()}"
                       status_text.color = "#F38BA8"
                       status_text.update()
 
               page.run_task(render_loop)
 
           ft.run(main)
-          """)
-
-          os.makedirs("flet_app/src", exist_ok=True)
-          with open("flet_app/main.py", "w") as f:
-              f.write(app_code)
-          with open("flet_app/src/main.py", "w") as f:
-              f.write(app_code)
           EOF
+          cp flet_app/main.py flet_app/src/main.py
 
       - name: Build Flet Android APK
         working-directory: flet_app
@@ -323,5 +314,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64-mario-head-apk-v11
+          name: sm64-mario-head-apk-v12
           path: flet_app/build/apk/*.apk
