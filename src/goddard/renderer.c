@@ -1,3 +1,9 @@
+
+extern void sw_renderer_draw_tri(
+    float x0, float y0, float z0, uint8_t r0, uint8_t g0, uint8_t b0,
+    float x1, float y1, float z1, uint8_t r1, uint8_t g1, uint8_t b1,
+    float x2, float y2, float z2, uint8_t r2, uint8_t g2, uint8_t b2
+);
 #include <ultra64.h>
 #include <stdarg.h>
 #include <stdio.h>
