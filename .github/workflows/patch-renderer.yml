@@ -1,0 +1,324 @@
+name: Setup Software Renderer for Goddard
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  patch-renderer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate software renderer & minimal N64 headers
+        run: |
+          python3 - << 'EOF'
+          import os, textwrap
+
+          os.makedirs("include/PR", exist_ok=True)
+          os.makedirs("src/goddard", exist_ok=True)
+          os.makedirs("flet_app/c_src", exist_ok=True)
+
+          # 1. Minimal N64 types header so src/goddard compiles without full libultra
+          with open("include/PR/ultratypes.h", "w") as f:
+              f.write(textwrap.dedent("""\
+              #ifndef _ULTRATYPES_H_
+              #define _ULTRATYPES_H_
+              #include <stdint.h>
+              #include <stddef.h>
+              typedef int8_t   s8;
+              typedef uint8_t  u8;
+              typedef int16_t  s16;
+              typedef uint16_t u16;
+              typedef int32_t  s32;
+              typedef uint32_t u32;
+              typedef int64_t  s64;
+              typedef uint64_t u64;
+              typedef volatile uint8_t  vu8;
+              typedef volatile uint16_t vu16;
+              typedef volatile uint32_t vu32;
+              typedef volatile uint64_t vu64;
+              typedef volatile int8_t   vs8;
+              typedef volatile int16_t  vs16;
+              typedef volatile int32_t  vs32;
+              typedef volatile int64_t  vs64;
+              typedef float  f32;
+              typedef double f64;
+              #ifndef TRUE
+              #define TRUE 1
+              #endif
+              #ifndef FALSE
+              #define FALSE 0
+              #endif
+              #ifndef NULL
+              #define NULL ((void *)0)
+              #endif
+              #endif
+              """))
+
+          # 2. Stub gbi.h so any Gfx / Vtx / Mtx struct references compile cleanly
+          with open("include/PR/gbi.h", "w") as f:
+              f.write(textwrap.dedent("""\
+              #ifndef _GBI_H_
+              #define _GBI_H_
+              #include "ultratypes.h"
+              typedef union {
+                  struct { u32 w0; u32 w1; } words;
+                  long long int force_structure_alignment;
+              } Gfx;
+              typedef struct {
+                  s16 ob[3];
+                  u16 flag;
+                  s16 tc[2];
+                  u8  cn[4];
+              } Vtx_t;
+              typedef struct {
+                  s16 ob[3];
+                  u16 flag;
+                  s16 tc[2];
+                  s8  n[3];
+                  u8  a;
+              } Vtx_tn;
+              typedef union {
+                  Vtx_t  v;
+                  Vtx_tn n;
+                  long long int force_structure_alignment;
+              } Vtx;
+              typedef long Mtx_t[4][4];
+              typedef union {
+                  Mtx_t m;
+                  long long int force_structure_alignment;
+              } Mtx;
+              typedef struct {
+                  u8 col[3];
+                  u8 pad1;
+                  u8 colc[3];
+                  u8 pad2;
+                  s8 dir[3];
+                  u8 pad3;
+              } Light_t;
+              typedef union {
+                  Light_t l;
+                  long long int force_structure_alignment;
+              } Light;
+              typedef struct {
+                  u8 col[3];
+                  u8 pad1;
+                  u8 colc[3];
+                  u8 pad2;
+              } Ambient_t;
+              typedef union {
+                  Ambient_t l;
+                  long long int force_structure_alignment;
+              } Ambient;
+              typedef struct {
+                  Ambient a;
+                  Light   l[7];
+              } Lightsn;
+              typedef struct {
+                  Ambient a;
+                  Light   l[1];
+              } Lights1;
+              typedef u8 Texture;
+              #define G_MTX_MODELVIEW  0x00
+              #define G_MTX_PROJECTION 0x04
+              #define G_MTX_MUL        0x00
+              #define G_MTX_LOAD       0x02
+              #define G_MTX_NOPUSH     0x00
+              #define G_MTX_PUSH       0x01
+              #endif
+              """))
+
+          # 3. Self-contained RGBA8888 Software Rasterizer & Goddard Renderer Hooks
+          with open("src/goddard/sw_renderer.c", "w") as f:
+              f.write(textwrap.dedent("""\
+              #include <stdint.h>
+              #include <stdlib.h>
+              #include <string.h>
+              #include <math.h>
+              #include "PR/ultratypes.h"
+              #include "PR/gbi.h"
+              #include "gd_types.h"
+              #include "gd_main.h"
+              #include "renderer.h"
+
+              static uint8_t *s_fb = NULL;
+              static float   *s_zbuf = NULL;
+              static int      s_w = 320;
+              static int      s_h = 240;
+
+              void sw_renderer_bind_framebuffer(uint8_t *fb, int w, int h) {
+                  s_fb = fb;
+                  s_w = w;
+                  s_h = h;
+                  if (s_zbuf) free(s_zbuf);
+                  s_zbuf = (float *)malloc(sizeof(float) * w * h);
+              }
+
+              void sw_renderer_clear(uint8_t r, uint8_t g, uint8_t b) {
+                  if (!s_fb || !s_zbuf) return;
+                  int count = s_w * s_h;
+                  for (int i = 0; i < count; i++) {
+                      s_fb[i * 4 + 0] = r;
+                      s_fb[i * 4 + 1] = g;
+                      s_fb[i * 4 + 2] = b;
+                      s_fb[i * 4 + 3] = 255;
+                      s_zbuf[i] = 1e9f;
+                  }
+              }
+
+              static inline float edge_fn(float ax, float ay, float bx, float by, float cx, float cy) {
+                  return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
+              }
+
+              void sw_renderer_draw_tri(
+                  float x0, float y0, float z0, uint8_t r0, uint8_t g0, uint8_t b0,
+                  float x1, float y1, float z1, uint8_t r1, uint8_t g1, uint8_t b1,
+                  float x2, float y2, float z2, uint8_t r2, uint8_t g2, uint8_t b2
+              ) {
+                  if (!s_fb || !s_zbuf) return;
+                  float area = edge_fn(x0, y0, x1, y1, x2, y2);
+                  if (fabsf(area) < 1e-4f) return;
+                  if (area < 0.0f) {
+                      float tx = x1, ty = y1, tz = z1;
+                      uint8_t tr = r1, tg = g1, tb = b1;
+                      x1 = x2; y1 = y2; z1 = z2; r1 = r2; g1 = g2; b1 = b2;
+                      x2 = tx; y2 = ty; z2 = tz; r2 = tr; g2 = tg; b2 = tb;
+                      area = -area;
+                  }
+
+                  int minX = (int)fmaxf(0.0f, floorf(fminf(x0, fminf(x1, x2))));
+                  int maxX = (int)fminf((float)(s_w - 1), ceilf(fmaxf(x0, fmaxf(x1, x2))));
+                  int minY = (int)fmaxf(0.0f, floorf(fminf(y0, fminf(y1, y2))));
+                  int maxY = (int)fminf((float)(s_h - 1), ceilf(fmaxf(y0, fmaxf(y1, y2))));
+
+                  float inv_area = 1.0f / area;
+                  for (int py = minY; py <= maxY; py++) {
+                      float cy = py + 0.5f;
+                      for (int px = minX; px <= maxX; px++) {
+                          float cx = px + 0.5f;
+                          float w0 = edge_fn(x1, y1, x2, y2, cx, cy);
+                          float w1 = edge_fn(x2, y2, x0, y0, cx, cy);
+                          float w2 = edge_fn(x0, y0, x1, y1, cx, cy);
+                          if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                              w0 *= inv_area;
+                              w1 *= inv_area;
+                              w2 *= inv_area;
+                              float z = w0 * z0 + w1 * z1 + w2 * z2;
+                              int idx = py * s_w + px;
+                              if (z < s_zbuf[idx]) {
+                                  s_zbuf[idx] = z;
+                                  s_fb[idx * 4 + 0] = (uint8_t)(w0 * r0 + w1 * r1 + w2 * r2);
+                                  s_fb[idx * 4 + 1] = (uint8_t)(w0 * g0 + w1 * g1 + w2 * g2);
+                                  s_fb[idx * 4 + 2] = (uint8_t)(w0 * b0 + w1 * b1 + w2 * b2);
+                                  s_fb[idx * 4 + 3] = 255;
+                              }
+                          }
+                      }
+                  }
+              }
+
+              /* Stub external SM64 audio/OS symbols referenced by src/goddard */
+              void play_sound(s32 soundBits, f32 *pos) {
+                  (void)soundBits;
+                  (void)pos;
+              }
+              """))
+
+          # 4. Update gd_bridge.c to bind & clear framebuffer each frame
+          with open("flet_app/c_src/gd_bridge.c", "w") as f:
+              f.write(textwrap.dedent("""\
+              #include <stdint.h>
+              #include <stdlib.h>
+              #include <string.h>
+              #include "goddard/gd_main.h"
+              #include "goddard/renderer.h"
+
+              extern void sw_renderer_bind_framebuffer(uint8_t *fb, int w, int h);
+              extern void sw_renderer_clear(uint8_t r, uint8_t g, uint8_t b);
+              extern void sw_renderer_draw_tri(
+                  float x0, float y0, float z0, uint8_t r0, uint8_t g0, uint8_t b0,
+                  float x1, float y1, float z1, uint8_t r1, uint8_t g1, uint8_t b1,
+                  float x2, float y2, float z2, uint8_t r2, uint8_t g2, uint8_t b2
+              );
+
+              static uint8_t *s_gd_pool = NULL;
+              static uint8_t *s_framebuffer = NULL;
+              static int s_width = 320;
+              static int s_height = 240;
+
+              extern struct GdControl gGdCtrl;
+
+              void gd_bridge_init(int width, int height) {
+                  s_width = width;
+                  s_height = height;
+                  if (!s_gd_pool) {
+                      s_gd_pool = (uint8_t *)malloc(0x200000);
+                  }
+                  if (!s_framebuffer) {
+                      s_framebuffer = (uint8_t *)calloc(width * height * 4, 1);
+                  }
+                  sw_renderer_bind_framebuffer(s_framebuffer, width, height);
+                  gdm_init(s_gd_pool, 0x200000);
+                  gdm_setup();
+                  gdm_maketestdl(0);
+              }
+
+              void gd_bridge_touch(float norm_x, float norm_y, int is_down, int freeze_pin, int rotate_mode) {
+                  int sx = (int)(norm_x * 320.0f);
+                  int sy = (int)(norm_y * 240.0f);
+                  if (rotate_mode && is_down) {
+                      gGdCtrl.stickXf = (norm_x - 0.5f) * 160.0f;
+                      gGdCtrl.stickYf = (0.5f - norm_y) * 160.0f;
+                      gGdCtrl.btnA = 0;
+                  } else {
+                      gGdCtrl.stickXf = 0.0f;
+                      gGdCtrl.stickYf = 0.0f;
+                      gGdCtrl.csrX = sx;
+                      gGdCtrl.csrY = sy;
+                      gGdCtrl.btnA = is_down ? 1 : 0;
+                  }
+                  gGdCtrl.trgR = freeze_pin ? 1 : 0;
+              }
+
+              void gd_bridge_step(void) {
+                  sw_renderer_clear(0, 0, 0);
+                  gdm_gettestdl(0);
+              }
+
+              const uint8_t* gd_bridge_get_framebuffer(void) {
+                  return s_framebuffer;
+              }
+              """))
+          EOF
+
+      - name: Hook sw_renderer_draw_tri into src/goddard/renderer.c
+        run: |
+          python3 - << 'EOF'
+          path = "src/goddard/renderer.c"
+          if os.path.exists(path):
+              with open(path, "r") as f:
+                  src = f.read()
+              hook = '''
+          extern void sw_renderer_draw_tri(
+              float x0, float y0, float z0, uint8_t r0, uint8_t g0, uint8_t b0,
+              float x1, float y1, float z1, uint8_t r1, uint8_t g1, uint8_t b1,
+              float x2, float y2, float z2, uint8_t r2, uint8_t g2, uint8_t b2
+          );
+          '''
+              if "sw_renderer_draw_tri" not in src:
+                  src = hook + src
+                  with open(path, "w") as f:
+                      f.write(src)
+          EOF
+
+      - name: Commit software renderer changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@github.com"
+          git add -A
+          git commit -m "Add software RGBA8888 renderer and N64 header stubs for libgoddard.so"
+          git push
