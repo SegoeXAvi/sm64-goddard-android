@@ -1,0 +1,53 @@
+name: Build Goddard Flet APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Flutter & Android SDK
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+
+      - name: Install Flet & Pillow
+        run: pip install flet pillow
+
+      - name: Compile libgoddard.so (arm64-v8a)
+        run: |
+          mkdir -p flet_app/jniLibs/arm64-v8a
+          NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
+          if [ -z "$NDK_CLANG" ]; then
+            echo "Installing Android NDK..."
+            yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264"
+            NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
+          fi
+          $NDK_CLANG -shared -fPIC -O2 \
+            src/goddard/*.c \
+            src/goddard/dynlists/*.c \
+            flet_app/c_src/gd_bridge.c \
+            -Iinclude -Isrc -lm \
+            -o flet_app/jniLibs/arm64-v8a/libgoddard.so
+
+      - name: Build Flet Android APK
+        working-directory: flet_app
+        run: flet build apk --arch arm64-v8a
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm64-mario-head-apk
+          path: flet_app/build/apk/*.apk
