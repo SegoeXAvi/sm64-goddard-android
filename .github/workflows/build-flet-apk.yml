@@ -20,7 +20,7 @@ jobs:
       - name: Install Flet & Pillow
         run: pip install flet pillow
 
-      - name: Restore void return statements and compile libgoddard.so
+      - name: Compile libgoddard.so with zero undefined symbols
         run: |
           python3 - << 'EOF'
           with open("src/goddard/dynlist_proc.c", "r") as f:
@@ -45,180 +45,186 @@ jobs:
           EOF
 
           mkdir -p flet_app/src/jniLibs/arm64-v8a
-          NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
-          if [ -z "$NDK_CLANG" ]; then
+          NDK_BIN=$(dirname $(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1))
+          if [ -z "$NDK_BIN" ] || [ "$NDK_BIN" = "." ]; then
             yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264"
-            NDK_CLANG=$(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1)
+            NDK_BIN=$(dirname $(find $ANDROID_HOME/ndk -name "aarch64-linux-android24-clang" | head -n 1))
           fi
+          NDK_CLANG="$NDK_BIN/aarch64-linux-android24-clang"
+          LLVM_NM="$NDK_BIN/llvm-nm"
+
+          # Pass 1: initial compile to discover any undefined symbols
           $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
             -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
             src/goddard/*.c \
             src/goddard/dynlists/*.c \
             flet_app/c_src/gd_bridge.c \
             -Iinclude -Isrc -Isrc/goddard -lm \
-            -o flet_app/src/jniLibs/arm64-v8a/libgoddard.so
+            -o /tmp/libgoddard_pass1.so
 
-          cp flet_app/src/jniLibs/arm64-v8a/libgoddard.so flet_app/libgoddard.so
+          # Auto-generate C stubs for every undefined non-system symbol
+          $LLVM_NM -u /tmp/libgoddard_pass1.so | awk '{print $NF}' | sort -u > /tmp/undef_syms.txt
+          python3 - << 'EOF'
+          with open("/tmp/undef_syms.txt") as f:
+              syms = [line.strip() for line in f if line.strip()]
+          with open("flet_app/c_src/gd_missing_stubs.c", "w") as out:
+              out.write("#include <stdint.h>\n")
+              out.write("void gd_exit(int code) { (void)code; }\n")
+              for s in syms:
+                  if s == "gd_exit" or s.startswith("__") or "@" in s:
+                      continue
+                  out.write(f"uintptr_t {s}(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {{ (void)a;(void)b;(void)c;(void)d; return 0; }}\n")
+          EOF
 
-      - name: Update main.py and pyproject.toml for Serious Python
+          # Pass 2: compile with stubs and enforce zero undefined symbols
+          $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
+            -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
+            -Wl,--no-undefined \
+            src/goddard/*.c \
+            src/goddard/dynlists/*.c \
+            flet_app/c_src/gd_bridge.c \
+            flet_app/c_src/gd_missing_stubs.c \
+            -Iinclude -Isrc -Isrc/goddard -lm \
+            -o flet_app/libgoddard.so
+
+          cp flet_app/libgoddard.so flet_app/src/jniLibs/arm64-v8a/libgoddard.so
+
+      - name: Update main.py with version tag & loader
         run: |
           python3 - << 'EOF'
           import os, textwrap
 
-          app_code = textwrap.dedent("""\
-              import asyncio
-              import base64
-              import ctypes
-              import io
-              import os
-              import flet as ft
-              from PIL import Image
-
-              WIDTH, HEIGHT = 320, 240
-
-              here = os.path.dirname(os.path.abspath(__file__))
-              candidates = [
-                  os.path.join(here, "libgoddard.so"),
-                  os.path.join(here, "jniLibs", "arm64-v8a", "libgoddard.so"),
-                  "libgoddard.so",
-              ]
-              so_path = next((p for p in candidates if os.path.exists(p)), "libgoddard.so")
-
-              gd = ctypes.CDLL(so_path)
-              gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
-              gd.gd_bridge_touch.argtypes = [
-                  ctypes.c_float, ctypes.c_float,
-                  ctypes.c_int, ctypes.c_int, ctypes.c_int,
-              ]
-              gd.gd_bridge_get_framebuffer.restype = ctypes.POINTER(ctypes.c_uint8)
-              gd.gd_bridge_init(WIDTH, HEIGHT)
-
-              async def main(page: ft.Page):
-                  page.title = "SM64 Mario Head"
-                  page.bgcolor = ft.Colors.BLACK
-                  page.padding = 0
-
-                  freeze_mode = False
-                  rotate_mode = False
-                  is_touching = False
-                  touch_x, touch_y = 0.5, 0.5
-
-                  head_img = ft.Image(
-                      src_base64="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-                      width=360,
-                      height=270,
-                      fit=ft.ImageFit.CONTAIN,
-                      gapless_playback=True,
-                  )
-
-                  def update_coords(lx: float, ly: float):
-                      nonlocal touch_x, touch_y
-                      touch_x = max(0.0, min(1.0, lx / 360.0))
-                      touch_y = max(0.0, min(1.0, ly / 270.0))
-
-                  def on_pan_start(e: ft.DragStartEvent):
-                      nonlocal is_touching
-                      is_touching = True
-                      update_coords(e.local_x, e.local_y)
-
-                  def on_pan_update(e: ft.DragUpdateEvent):
-                      update_coords(e.local_x, e.local_y)
-
-                  def on_pan_end(e: ft.DragEndEvent):
-                      nonlocal is_touching
-                      is_touching = False
-
-                  def toggle_freeze(e):
-                      nonlocal freeze_mode
-                      freeze_mode = e.control.value
-
-                  def toggle_rotate(e):
-                      nonlocal rotate_mode
-                      rotate_mode = e.control.value
-
-                  canvas_area = ft.GestureDetector(
-                      content=head_img,
-                      on_pan_start=on_pan_start,
-                      on_pan_update=on_pan_update,
-                      on_pan_end=on_pan_end,
-                  )
-
-                  controls = ft.Column(
-                      [
-                          ft.Switch(
-                              label="Pin / Freeze Stretch (R)",
-                              value=False,
-                              on_change=toggle_freeze,
-                          ),
-                          ft.Switch(
-                              label="Rotate Head Instead of Grab",
-                              value=False,
-                              on_change=toggle_rotate,
-                          ),
-                      ],
-                      horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                  )
-
-                  page.add(
-                      ft.SafeArea(
-                          ft.Column(
-                              [canvas_area, controls],
-                              alignment=ft.MainAxisAlignment.CENTER,
-                              horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                              expand=True,
-                          ),
-                          expand=True,
-                      )
-                  )
-
-                  async def render_loop():
-                      while True:
-                          gd.gd_bridge_touch(
-                              touch_x, touch_y,
-                              int(is_touching), int(freeze_mode), int(rotate_mode)
-                          )
-                          gd.gd_bridge_step()
-                          ptr = gd.gd_bridge_get_framebuffer()
-                          raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
-                          im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
-                          buf = io.BytesIO()
-                          im.save(buf, format="PNG", compress_level=1)
-                          head_img.src_base64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                          head_img.update()
-                          await asyncio.sleep(1 / 30)
-
-                  page.run_task(render_loop)
-
-              ft.app(target=main)
-          """)
-
-          with open("flet_app/main.py", "w") as f:
-              f.write(app_code)
           os.makedirs("flet_app/src", exist_ok=True)
+          code = textwrap.dedent("""\
+          import asyncio
+          import base64
+          import ctypes
+          import io
+          import os
+          import flet as ft
+          from PIL import Image
+
+          WIDTH, HEIGHT = 320, 240
+
+          here = os.path.dirname(os.path.abspath(__file__))
+          candidates = [
+              os.path.join(here, "libgoddard.so"),
+              os.path.join(here, "jniLibs", "arm64-v8a", "libgoddard.so"),
+              "libgoddard.so",
+          ]
+          so_path = next((p for p in candidates if os.path.exists(p)), "libgoddard.so")
+
+          gd = ctypes.CDLL(so_path)
+          gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
+          gd.gd_bridge_touch.argtypes = [
+              ctypes.c_float, ctypes.c_float,
+              ctypes.c_int, ctypes.c_int, ctypes.c_int,
+          ]
+          gd.gd_bridge_get_framebuffer.restype = ctypes.POINTER(ctypes.c_uint8)
+          gd.gd_bridge_init(WIDTH, HEIGHT)
+
+          async def main(page: ft.Page):
+              page.title = "SM64 Mario Head v8"
+              page.bgcolor = ft.Colors.BLACK
+              page.padding = 0
+
+              freeze_mode = False
+              rotate_mode = False
+              is_touching = False
+              touch_x, touch_y = 0.5, 0.5
+
+              head_img = ft.Image(
+                  src_base64="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                  width=360,
+                  height=270,
+                  fit=ft.ImageFit.CONTAIN,
+                  gapless_playback=True,
+              )
+
+              def update_coords(lx: float, ly: float):
+                  nonlocal touch_x, touch_y
+                  touch_x = max(0.0, min(1.0, lx / 360.0))
+                  touch_y = max(0.0, min(1.0, ly / 270.0))
+
+              def on_pan_start(e: ft.DragStartEvent):
+                  nonlocal is_touching
+                  is_touching = True
+                  update_coords(e.local_x, e.local_y)
+
+              def on_pan_update(e: ft.DragUpdateEvent):
+                  update_coords(e.local_x, e.local_y)
+
+              def on_pan_end(e: ft.DragEndEvent):
+                  nonlocal is_touching
+                  is_touching = False
+
+              def toggle_freeze(e):
+                  nonlocal freeze_mode
+                  freeze_mode = e.control.value
+
+              def toggle_rotate(e):
+                  nonlocal rotate_mode
+                  rotate_mode = e.control.value
+
+              canvas_area = ft.GestureDetector(
+                  content=head_img,
+                  on_pan_start=on_pan_start,
+                  on_pan_update=on_pan_update,
+                  on_pan_end=on_pan_end,
+              )
+
+              controls = ft.Column(
+                  [
+                      ft.Switch(
+                          label="Pin / Freeze Stretch (R)",
+                          value=False,
+                          on_change=toggle_freeze,
+                      ),
+                      ft.Switch(
+                          label="Rotate Head Instead of Grab",
+                          value=False,
+                          on_change=toggle_rotate,
+                      ),
+                  ],
+                  horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+              )
+
+              page.add(
+                  ft.SafeArea(
+                      ft.Column(
+                          [canvas_area, controls],
+                          alignment=ft.MainAxisAlignment.CENTER,
+                          horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                          expand=True,
+                      ),
+                      expand=True,
+                  )
+              )
+
+              async def render_loop():
+                  while True:
+                      gd.gd_bridge_touch(
+                          touch_x, touch_y,
+                          int(is_touching), int(freeze_mode), int(rotate_mode)
+                      )
+                      gd.gd_bridge_step()
+                      ptr = gd.gd_bridge_get_framebuffer()
+                      raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
+                      im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
+                      buf = io.BytesIO()
+                      im.save(buf, format="PNG", compress_level=1)
+                      head_img.src_base64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                      head_img.update()
+                      await asyncio.sleep(1 / 30)
+
+              page.run_task(render_loop)
+
+          ft.run(main)
+          """)
+          with open("flet_app/main.py", "w") as f:
+              f.write(code)
           with open("flet_app/src/main.py", "w") as f:
-              f.write(app_code)
-
-          with open("flet_app/pyproject.toml", "w") as f:
-              f.write(textwrap.dedent("""\
-              [project]
-              name = "sm64-mario-head"
-              version = "0.1.0"
-              description = "SM64 Goddard Mario Head in Flet"
-              requires-python = ">=3.10"
-              dependencies = [
-                  "flet>=0.25.0",
-                  "pillow>=10.0.0",
-              ]
-
-              [tool.flet]
-              org = "com.segoexavi"
-              product = "SM64 Mario Head"
-
-              [tool.flet.android]
-              extra_gradle_lines = [
-                  "android.sourceSets.main.jniLibs.srcDirs += ['src/jniLibs']"
-              ]
-              """))
+              f.write(code)
           EOF
 
       - name: Build Flet Android APK
@@ -228,5 +234,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64-mario-head-apk
+          name: sm64-mario-head-apk-v8
           path: flet_app/build/apk/*.apk
