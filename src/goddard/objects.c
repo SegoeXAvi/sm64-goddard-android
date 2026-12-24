@@ -125,7 +125,7 @@ void func_8017BE60(struct GdPlaneF *a0) {
 void func_8017BED0(UNUSED struct ObjGroup *a0, UNUSED struct GdObj *a1) {
     UNUSED u8 sp00[8];
     /* Debug stub? */
-    return;
+    return 0;
 }
 
 /* @ 22A6C4 for 0x2CC; orig. name: func_8017BEF4 */
@@ -1047,7 +1047,7 @@ s32 apply_to_obj_types_in_group(s32 types, applyproc_t fn, struct ObjGroup *grou
 #ifdef AVOID_UB
         return fnAppliedCount;
 #else
-        return;
+        return 0;
 #endif
     }
 
@@ -1491,7 +1491,7 @@ void move_animator(struct ObjAnimator *animObj) {
     }
 
     if (animObj->unk14 == NULL) {
-        return;
+        return 0;
     }
 
     animData = (struct AnimDataInfo *) animObj->animdata->link1C->obj;
@@ -1504,7 +1504,7 @@ void move_animator(struct ObjAnimator *animObj) {
     }
 
     if (animData->type == 0) {
-        return;
+        return 0;
     }
 
     unusedVec.x = 4.0f;
@@ -1713,7 +1713,7 @@ void drag_picked_object(struct GdObj *inputObj) {
     ctrl = &gGdCtrl;
 
     if (gViewUpdateCamera == NULL) {
-        return;
+        return 0;
     }
 
     sp28 = gd_vec3f_magnitude(&gViewUpdateCamera->unk40);
@@ -1787,7 +1787,7 @@ void move_camera(struct ObjCamera *cam) {
 
     ctrl = &gGdCtrl;
     if ((cam->unk2C & 0x10) == 0) {
-        return;
+        return 0;
     }
 
     spE0.x = spE0.y = spE0.z = 0.0f;
@@ -1918,7 +1918,7 @@ void func_8018100C(struct ObjLight *light) {
         light->unk3C &= ~1;
     }
     // if (1)?
-    return;
+    return 0;
     // unreachable
     light->position.x += light->unk80.x;
     light->position.y += light->unk80.y;
@@ -1937,7 +1937,7 @@ void func_8018100C(struct ObjLight *light) {
         light->unk80.z = -light->unk80.z;
     }
 
-    return;
+    return 0;
     // more unreachable
     D_801A81C0 += 1.0; //? 1.0f
     D_801A81C4 += 0.6; //? 0.6f
@@ -1951,7 +1951,7 @@ void func_8018100C(struct ObjLight *light) {
     light->position.x = light->unk8C.x;
     light->position.y = light->unk8C.y;
     light->position.z = light->unk8C.z;
-    return;
+    return 0;
     // even more unreachable
     gd_mat4f_mult_vec3f(&light->unk80, &mtx);
     imout(); // this call would cause an issue if it was reachable

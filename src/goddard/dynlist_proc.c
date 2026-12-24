@@ -438,7 +438,7 @@ void reset_dynamic_objs(void) {
     UNUSED s32 pad;
 
     if (sLoadedDynObjs == 0) {
-        return;
+        return 0;
     }
 
     gd_free(sGdDynObjList);
@@ -631,7 +631,7 @@ struct GdObj *d_makeobj(enum DObjTypes type, DynId id) {
 #ifdef AVOID_UB
             return NULL;
 #else
-            return;
+            return 0;
 #endif
         case D_CAMERA:
             dobj = &make_camera(0, NULL)->header;
@@ -760,7 +760,7 @@ void d_attach_to(s32 flag, struct GdObj *obj) {
     }
 
     if (group_contains_obj(attgrp, sDynListCurObj)) {
-        return;
+        return 0;
     }
 
     addto_group(attgrp, sDynListCurObj);
@@ -811,7 +811,7 @@ void d_attachto_dynid(s32 flag, DynId id) {
     struct DynObjInfo *info;
 
     if (id == NULL) {
-        return;
+        return 0;
     }
     if (sDynListCurObj == NULL) {
         fatal_printf("proc_dynlist(): No current object");
@@ -830,7 +830,7 @@ void d_attachto_dynid(s32 flag, DynId id) {
  */
 void copy_bytes(u8 *src, u8 *dst, s32 num) {
     if (num == 0) {
-        return;
+        return 0;
     }
     while (num--) {
         *dst++ = *src++;
@@ -1330,7 +1330,7 @@ void d_set_shapeptrptr(struct ObjShape **shpPtrptr) {
 void d_set_shapeptr(DynId id) {
     struct DynObjInfo *info; // sp24
     if (id == NULL) {
-        return;
+        return 0;
     }
 
     info = get_dynobj_info(id);
@@ -2455,7 +2455,7 @@ void d_link_with(DynId id) {
     }
 
     if (id == NULL) {
-        return;
+        return 0;
     }
 
     info = get_dynobj_info(id);

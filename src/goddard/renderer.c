@@ -296,7 +296,7 @@ void draw_net(struct ObjNet *net) { (void)net; }
 void draw_gadget(struct ObjGadget *gdg) { (void)gdg; }
 void draw_camera(struct ObjCamera *cam) { (void)cam; }
 void draw_light(struct ObjLight *light) {
-    if (light) s_light_dir = light->pos;
+    (void)light;
 }
 void draw_particle(struct ObjParticle *ptc) { (void)ptc; }
 void draw_bone(struct ObjBone *bone) { (void)bone; }
