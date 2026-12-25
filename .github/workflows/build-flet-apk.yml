@@ -20,7 +20,7 @@ jobs:
       - name: Install Flet & Pillow
         run: pip install flet pillow
 
-      - name: Compile libgoddard.so with real memory allocator, dynlist loader, & crash guard
+      - name: Restore void return statements and compile libgoddard.so
         run: |
           python3 - << 'EOF'
           import os, textwrap
@@ -47,7 +47,6 @@ jobs:
 
           os.makedirs("flet_app/c_src", exist_ok=True)
 
-          # Real implementations for stripped renderer/memory/dynlist helpers
           with open("flet_app/c_src/gd_runtime_impl.c", "w") as f:
               f.write(textwrap.dedent("""\
               #include <stdint.h>
@@ -92,9 +91,6 @@ jobs:
                   return ptr;
               }
 
-              void *gd_malloc_perm(u32 size) { return gd_malloc(size, 1); }
-              void *gd_malloc_temp(u32 size) { return gd_malloc(size, 0); }
-
               void *gd_allocblock(u32 size) {
                   return gd_malloc(size, 1);
               }
@@ -120,7 +116,6 @@ jobs:
               }
               """))
 
-          # Crash-guarded bridge for Python ctypes
           with open("flet_app/c_src/gd_bridge.c", "w") as f:
               f.write(textwrap.dedent("""\
               #include <stdint.h>
@@ -290,8 +285,9 @@ jobs:
 
           cp flet_app/libgoddard.so flet_app/src/jniLibs/arm64-v8a/libgoddard.so
 
-      - name: Write main.py v13
+      - name: Write main.py
         run: |
+          mkdir -p flet_app/src
           cat << 'EOF' > flet_app/main.py
           import asyncio
           import base64
@@ -305,7 +301,7 @@ jobs:
           WIDTH, HEIGHT = 320, 240
 
           async def main(page: ft.Page):
-              page.title = "SM64 Mario Head v13"
+              page.title = "SM64 Mario Head v14"
               page.bgcolor = "#11111B"
               page.padding = 0
 
@@ -415,12 +411,12 @@ jobs:
 
                       init_rc = gd.gd_bridge_init(WIDTH, HEIGHT)
                       if init_rc != 0:
-                          status_text.value = f"Goddard init caught SIGSEGV (rc={init_rc})"
+                          status_text.value = f"Goddard init caught signal (rc={init_rc})"
                           status_text.color = "#F38BA8"
                           status_text.update()
                           return
 
-                      status_text.value = "Running v13 (touch and drag Mario's face)"
+                      status_text.value = "Running (touch and drag Mario's face)"
                       status_text.update()
 
                       while True:
@@ -430,11 +426,10 @@ jobs:
                           )
                           step_rc = gd.gd_bridge_step()
                           if step_rc != 0:
-                              status_text.value = f"Goddard step caught SIGSEGV (rc={step_rc})"
+                              status_text.value = f"Goddard step caught signal (rc={step_rc})"
                               status_text.color = "#F38BA8"
                               status_text.update()
                               break
-
                           ptr = gd.gd_bridge_get_framebuffer()
                           raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
                           im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
@@ -444,7 +439,7 @@ jobs:
                           head_img.update()
                           await asyncio.sleep(1 / 30)
                   except Exception as ex:
-                      status_text.value = "Error: " + str(ex) + "\n" + traceback.format_exc()
+                      status_text.value = f"Error: {ex}\n{traceback.format_exc()}"
                       status_text.color = "#F38BA8"
                       status_text.update()
 
@@ -461,5 +456,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64-mario-head-apk-v13
+          name: sm64-mario-head-apk-v14
           path: flet_app/build/apk/*.apk
