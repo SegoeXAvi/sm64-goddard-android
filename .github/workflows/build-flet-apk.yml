@@ -20,30 +20,27 @@ jobs:
       - name: Install Flet & Pillow
         run: pip install flet pillow
 
-      - name: Restore void return statements and compile libgoddard.so
+      - name: Patch C, implement gdm_gettestdl & compile libgoddard.so
         run: |
           python3 - << 'EOF'
           import os, textwrap
 
-          with open("src/goddard/dynlist_proc.c", "r") as f:
-              lines = f.readlines()
-          if len(lines) >= 634:
-              lines[633] = lines[633].replace("return;", "return 0;")
-          for i, l in enumerate(lines):
-              if i != 633:
-                  lines[i] = l.replace("return 0;", "return;")
-          with open("src/goddard/dynlist_proc.c", "w") as f:
-              f.writelines(lines)
+          def fix_ret(path, line_idx):
+              if not os.path.exists(path): return
+              with open(path) as f: lines = f.readlines()
+              if len(lines) > line_idx: lines[line_idx] = lines[line_idx].replace("return;", "return 0;")
+              for i, l in enumerate(lines):
+                  if i != line_idx: lines[i] = l.replace("return 0;", "return;")
+              with open(path, "w") as f: f.writelines(lines)
 
-          with open("src/goddard/objects.c", "r") as f:
-              lines = f.readlines()
-          if len(lines) >= 1050:
-              lines[1049] = lines[1049].replace("return;", "return 0;")
-          for i, l in enumerate(lines):
-              if i != 1049:
-                  lines[i] = l.replace("return 0;", "return;")
-          with open("src/goddard/objects.c", "w") as f:
-              f.writelines(lines)
+          fix_ret("src/goddard/dynlist_proc.c", 633)
+          fix_ret("src/goddard/objects.c", 1049)
+
+          # Strip gdm_gettestdl from renderer.c if present so we can drive the scene cleanly
+          if os.path.exists("src/goddard/renderer.c"):
+              with open("src/goddard/renderer.c") as f: rsrc = f.read()
+              rsrc = rsrc.replace("void *gdm_gettestdl(", "void *gdm_gettestdl_unused(")
+              with open("src/goddard/renderer.c", "w") as f: f.write(rsrc)
 
           os.makedirs("flet_app/c_src", exist_ok=True)
 
@@ -56,20 +53,27 @@ jobs:
               #include <math.h>
               #include "goddard/gd_types.h"
               #include "goddard/dynlists/dynlists.h"
+              #include "goddard/objects.h"
+              #include "goddard/draw_objects.h"
+              #include "goddard/gd_main.h"
 
               extern struct ObjGroup *proc_dynlist(struct DynList *dylist);
+              extern void update_view(struct ObjView *view);
 
               static uint8_t *s_mem_base = NULL;
               static size_t s_mem_size = 0;
               static size_t s_mem_offset = 0;
 
               struct ObjView *gGdViews = NULL;
+              struct ObjView *s_main_view = NULL;
               u32 *gGdFrameBuf = NULL;
 
               void gd_init_mem(void *addr, u32 size) {
                   s_mem_base = (uint8_t *)addr;
                   s_mem_size = (size_t)size;
                   s_mem_offset = 0;
+                  s_main_view = NULL;
+                  gGdViews = NULL;
                   if (s_mem_base && s_mem_size > 0) {
                       memset(s_mem_base, 0, s_mem_size);
                   }
@@ -79,26 +83,16 @@ jobs:
                   size_t aligned;
                   void *ptr;
                   (void)perm;
-                  if (!s_mem_base) {
-                      return calloc(1, size ? size : 16);
-                  }
+                  if (!s_mem_base) return calloc(1, size ? size : 16);
                   aligned = (size + 15) & ~((size_t)15);
-                  if (s_mem_offset + aligned > s_mem_size) {
-                      return calloc(1, size ? size : 16);
-                  }
+                  if (s_mem_offset + aligned > s_mem_size) return calloc(1, size ? size : 16);
                   ptr = s_mem_base + s_mem_offset;
                   s_mem_offset += aligned;
                   return ptr;
               }
 
-              void *gd_allocblock(u32 size) {
-                  return gd_malloc(size, 1);
-              }
-
-              u32 get_alloc_mem_amt(void) {
-                  return (u32)s_mem_offset;
-              }
-
+              void *gd_allocblock(u32 size) { return gd_malloc(size, 1); }
+              u32 get_alloc_mem_amt(void) { return (u32)s_mem_offset; }
               void gd_init(void) {}
               void gd_exit(int code) { (void)code; }
               void gd_printf(const char *fmt, ...) { (void)fmt; }
@@ -106,13 +100,31 @@ jobs:
               f64 gd_sin_d(f64 x) { return sin(x); }
               f64 gd_cos_d(f64 x) { return cos(x); }
               f64 gd_sqrt_d(f64 x) { return x > 0.0 ? sqrt(x) : 0.0; }
-
               u32 gd_get_ostime(void) { return 0; }
               f32 get_time_scale(void) { return 1.0f; }
 
               struct ObjGroup *load_dynlist(struct DynList *dylist) {
                   if (!dylist) return NULL;
                   return proc_dynlist(dylist);
+              }
+
+              void *gdm_gettestdl(s32 id) {
+                  struct ObjView *v;
+                  (void)id;
+                  if (!s_main_view) {
+                      for (v = gGdViewList; v != NULL; v = v->next) {
+                          if (v->components != NULL) {
+                              s_main_view = v;
+                              break;
+                          }
+                      }
+                      if (!s_main_view) s_main_view = gGdViewList;
+                  }
+                  if (s_main_view) {
+                      s_main_view->flags |= VIEW_UPDATE | VIEW_DRAW;
+                      update_view(s_main_view);
+                  }
+                  return NULL;
               }
               """))
 
@@ -132,9 +144,8 @@ jobs:
 
               static uint8_t *s_gd_pool = NULL;
               static uint8_t *s_framebuffer = NULL;
-              static int s_width = 320;
-              static int s_height = 240;
               static int s_ready = 0;
+              static int s_step_stage = 0;
 
               static sigjmp_buf s_jmp_buf;
               static volatile sig_atomic_t s_in_guard = 0;
@@ -150,15 +161,8 @@ jobs:
               int gd_bridge_init(int width, int height) {
                   struct sigaction sa, old_segv, old_abrt;
                   int rc = 0;
-
-                  s_width = width;
-                  s_height = height;
-                  if (!s_gd_pool) {
-                      s_gd_pool = (uint8_t *)calloc(1, 0x400000);
-                  }
-                  if (!s_framebuffer) {
-                      s_framebuffer = (uint8_t *)calloc(width * height * 4, 1);
-                  }
+                  if (!s_gd_pool) s_gd_pool = (uint8_t *)calloc(1, 0x400000);
+                  if (!s_framebuffer) s_framebuffer = (uint8_t *)calloc(width * height * 4, 1);
                   sw_renderer_bind_framebuffer(s_framebuffer, width, height);
                   sw_renderer_clear(17, 17, 27);
 
@@ -170,17 +174,20 @@ jobs:
 
                   s_in_guard = 1;
                   if (sigsetjmp(s_jmp_buf, 1) == 0) {
+                      s_step_stage = 1;
                       gdm_init(s_gd_pool, 0x400000);
+                      s_step_stage = 2;
                       gdm_setup();
+                      s_step_stage = 3;
                       gdm_maketestdl(0);
+                      s_step_stage = 4;
                       s_ready = 1;
                       rc = 0;
                   } else {
                       s_ready = 0;
-                      rc = -1;
+                      rc = -s_step_stage;
                   }
                   s_in_guard = 0;
-
                   sigaction(SIGSEGV, &old_segv, NULL);
                   sigaction(SIGABRT, &old_abrt, NULL);
                   return rc;
@@ -206,8 +213,7 @@ jobs:
               int gd_bridge_step(void) {
                   struct sigaction sa, old_segv;
                   int rc = 0;
-                  if (!s_ready) return -2;
-
+                  if (!s_ready) return -99;
                   sw_renderer_clear(17, 17, 27);
 
                   memset(&sa, 0, sizeof(sa));
@@ -217,14 +223,14 @@ jobs:
 
                   s_in_guard = 1;
                   if (sigsetjmp(s_jmp_buf, 1) == 0) {
+                      s_step_stage = 10;
                       gdm_gettestdl(0);
                       rc = 0;
                   } else {
                       s_ready = 0;
-                      rc = -1;
+                      rc = -s_step_stage;
                   }
                   s_in_guard = 0;
-
                   sigaction(SIGSEGV, &old_segv, NULL);
                   return rc;
               }
@@ -244,64 +250,36 @@ jobs:
           NDK_BIN=$(dirname "$NDK_CLANG")
 
           : > flet_app/c_src/gd_missing_stubs.c
+          FLAGS="-shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration -Iinclude -Isrc -Isrc/goddard -lm"
+          SRCS="src/goddard/*.c src/goddard/dynlists/*.c flet_app/c_src/gd_runtime_impl.c flet_app/c_src/gd_bridge.c flet_app/c_src/gd_missing_stubs.c"
 
-          $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
-            -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
-            src/goddard/*.c \
-            src/goddard/dynlists/*.c \
-            flet_app/c_src/gd_runtime_impl.c \
-            flet_app/c_src/gd_bridge.c \
-            flet_app/c_src/gd_missing_stubs.c \
-            -Iinclude -Isrc -Isrc/goddard -lm \
-            -o flet_app/libgoddard.so
-
+          $NDK_CLANG $FLAGS $SRCS -o flet_app/libgoddard.so
           "$NDK_BIN/llvm-nm" -u flet_app/libgoddard.so | awk '{print $NF}' | grep -v '^_' | grep -v '@@' | sort -u > undef_syms.txt || true
           python3 - << 'EOF'
+          known = {"malloc","calloc","realloc","free","memcpy","memset","memmove","memcmp","strlen","strcpy","strncpy","strcmp","strncmp","sprintf","snprintf","printf","fprintf","vsnprintf","sinf","cosf","tanf","sqrtf","fabsf","floorf","ceilf","fminf","fmaxf","atan2f","acosf","asinf","powf","sin","cos","sqrt","fabs","floor","ceil","atan2","exit","abort","sigaction","sigemptyset","sigsetjmp","siglongjmp"}
           with open("undef_syms.txt") as f:
-              syms = [s.strip() for s in f if s.strip()]
-          known = {"malloc", "calloc", "realloc", "free", "memcpy", "memset", "memmove", "memcmp",
-                   "strlen", "strcpy", "strncpy", "strcmp", "strncmp", "sprintf", "snprintf",
-                   "printf", "fprintf", "vsnprintf", "sinf", "cosf", "tanf", "sqrtf", "fabsf",
-                   "floorf", "ceilf", "fminf", "fmaxf", "atan2f", "acosf", "asinf", "powf",
-                   "sin", "cos", "sqrt", "fabs", "floor", "ceil", "atan2", "exit", "abort",
-                   "sigaction", "sigemptyset", "sigsetjmp", "siglongjmp"}
-          extra = [s for s in syms if s not in known and s.isidentifier()]
+              extra = [s.strip() for s in f if s.strip() and s.strip() not in known and s.strip().isidentifier()]
           print("Remaining auto-stubbed symbols:", extra)
           with open("flet_app/c_src/gd_missing_stubs.c", "w") as out:
               for s in extra:
                   out.write(f"long {s}(void) {{ return 0; }}\n")
           EOF
 
-          $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
-            -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
-            -Wl,--no-undefined \
-            src/goddard/*.c \
-            src/goddard/dynlists/*.c \
-            flet_app/c_src/gd_runtime_impl.c \
-            flet_app/c_src/gd_bridge.c \
-            flet_app/c_src/gd_missing_stubs.c \
-            -Iinclude -Isrc -Isrc/goddard -lm \
-            -o flet_app/libgoddard.so
-
+          $NDK_CLANG $FLAGS -Wl,--no-undefined $SRCS -o flet_app/libgoddard.so
           cp flet_app/libgoddard.so flet_app/src/jniLibs/arm64-v8a/libgoddard.so
 
       - name: Write main.py
         run: |
           mkdir -p flet_app/src
           cat << 'EOF' > flet_app/main.py
-          import asyncio
-          import base64
-          import ctypes
-          import io
-          import os
-          import traceback
+          import asyncio, base64, ctypes, io, os, traceback
           import flet as ft
           from PIL import Image
 
           WIDTH, HEIGHT = 320, 240
 
           async def main(page: ft.Page):
-              page.title = "SM64 Mario Head v14"
+              page.title = "SM64 Mario Head v15"
               page.bgcolor = "#11111B"
               page.padding = 0
 
@@ -456,5 +434,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64-mario-head-apk-v14
+          name: sm64-mario-head-apk-v15
           path: flet_app/build/apk/*.apk
