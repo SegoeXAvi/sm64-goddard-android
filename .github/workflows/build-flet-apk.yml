@@ -20,7 +20,7 @@ jobs:
       - name: Install Flet & Pillow
         run: pip install flet pillow
 
-      - name: Restore void return statements and compile libgoddard.so
+      - name: Compile libgoddard.so with real memory allocator, dynlist loader, & crash guard
         run: |
           python3 - << 'EOF'
           import os, textwrap
@@ -46,11 +46,88 @@ jobs:
               f.writelines(lines)
 
           os.makedirs("flet_app/c_src", exist_ok=True)
+
+          # Real implementations for stripped renderer/memory/dynlist helpers
+          with open("flet_app/c_src/gd_runtime_impl.c", "w") as f:
+              f.write(textwrap.dedent("""\
+              #include <stdint.h>
+              #include <stddef.h>
+              #include <stdlib.h>
+              #include <string.h>
+              #include <math.h>
+              #include "goddard/gd_types.h"
+              #include "goddard/dynlists/dynlists.h"
+
+              extern struct ObjGroup *proc_dynlist(struct DynList *dylist);
+
+              static uint8_t *s_mem_base = NULL;
+              static size_t s_mem_size = 0;
+              static size_t s_mem_offset = 0;
+
+              struct ObjView *gGdViews = NULL;
+              u32 *gGdFrameBuf = NULL;
+
+              void gd_init_mem(void *addr, u32 size) {
+                  s_mem_base = (uint8_t *)addr;
+                  s_mem_size = (size_t)size;
+                  s_mem_offset = 0;
+                  if (s_mem_base && s_mem_size > 0) {
+                      memset(s_mem_base, 0, s_mem_size);
+                  }
+              }
+
+              void *gd_malloc(u32 size, u8 perm) {
+                  size_t aligned;
+                  void *ptr;
+                  (void)perm;
+                  if (!s_mem_base) {
+                      return calloc(1, size ? size : 16);
+                  }
+                  aligned = (size + 15) & ~((size_t)15);
+                  if (s_mem_offset + aligned > s_mem_size) {
+                      return calloc(1, size ? size : 16);
+                  }
+                  ptr = s_mem_base + s_mem_offset;
+                  s_mem_offset += aligned;
+                  return ptr;
+              }
+
+              void *gd_malloc_perm(u32 size) { return gd_malloc(size, 1); }
+              void *gd_malloc_temp(u32 size) { return gd_malloc(size, 0); }
+
+              void *gd_allocblock(u32 size) {
+                  return gd_malloc(size, 1);
+              }
+
+              u32 get_alloc_mem_amt(void) {
+                  return (u32)s_mem_offset;
+              }
+
+              void gd_init(void) {}
+              void gd_exit(int code) { (void)code; }
+              void gd_printf(const char *fmt, ...) { (void)fmt; }
+
+              f64 gd_sin_d(f64 x) { return sin(x); }
+              f64 gd_cos_d(f64 x) { return cos(x); }
+              f64 gd_sqrt_d(f64 x) { return x > 0.0 ? sqrt(x) : 0.0; }
+
+              u32 gd_get_ostime(void) { return 0; }
+              f32 get_time_scale(void) { return 1.0f; }
+
+              struct ObjGroup *load_dynlist(struct DynList *dylist) {
+                  if (!dylist) return NULL;
+                  return proc_dynlist(dylist);
+              }
+              """))
+
+          # Crash-guarded bridge for Python ctypes
           with open("flet_app/c_src/gd_bridge.c", "w") as f:
               f.write(textwrap.dedent("""\
               #include <stdint.h>
               #include <stdlib.h>
               #include <string.h>
+              #include <setjmp.h>
+              #include <signal.h>
               #include "goddard/gd_main.h"
               #include "goddard/renderer.h"
 
@@ -62,8 +139,23 @@ jobs:
               static uint8_t *s_framebuffer = NULL;
               static int s_width = 320;
               static int s_height = 240;
+              static int s_ready = 0;
 
-              void gd_bridge_init(int width, int height) {
+              static sigjmp_buf s_jmp_buf;
+              static volatile sig_atomic_t s_in_guard = 0;
+
+              static void segv_handler(int sig) {
+                  (void)sig;
+                  if (s_in_guard) {
+                      s_in_guard = 0;
+                      siglongjmp(s_jmp_buf, 1);
+                  }
+              }
+
+              int gd_bridge_init(int width, int height) {
+                  struct sigaction sa, old_segv, old_abrt;
+                  int rc = 0;
+
                   s_width = width;
                   s_height = height;
                   if (!s_gd_pool) {
@@ -74,9 +166,29 @@ jobs:
                   }
                   sw_renderer_bind_framebuffer(s_framebuffer, width, height);
                   sw_renderer_clear(17, 17, 27);
-                  gdm_init(s_gd_pool, 0x400000);
-                  gdm_setup();
-                  gdm_maketestdl(0);
+
+                  memset(&sa, 0, sizeof(sa));
+                  sa.sa_handler = segv_handler;
+                  sigemptyset(&sa.sa_mask);
+                  sigaction(SIGSEGV, &sa, &old_segv);
+                  sigaction(SIGABRT, &sa, &old_abrt);
+
+                  s_in_guard = 1;
+                  if (sigsetjmp(s_jmp_buf, 1) == 0) {
+                      gdm_init(s_gd_pool, 0x400000);
+                      gdm_setup();
+                      gdm_maketestdl(0);
+                      s_ready = 1;
+                      rc = 0;
+                  } else {
+                      s_ready = 0;
+                      rc = -1;
+                  }
+                  s_in_guard = 0;
+
+                  sigaction(SIGSEGV, &old_segv, NULL);
+                  sigaction(SIGABRT, &old_abrt, NULL);
+                  return rc;
               }
 
               void gd_bridge_touch(float norm_x, float norm_y, int is_down, int freeze_pin, int rotate_mode) {
@@ -96,9 +208,30 @@ jobs:
                   gGdCtrl.trgR = freeze_pin ? 1 : 0;
               }
 
-              void gd_bridge_step(void) {
+              int gd_bridge_step(void) {
+                  struct sigaction sa, old_segv;
+                  int rc = 0;
+                  if (!s_ready) return -2;
+
                   sw_renderer_clear(17, 17, 27);
-                  gdm_gettestdl(0);
+
+                  memset(&sa, 0, sizeof(sa));
+                  sa.sa_handler = segv_handler;
+                  sigemptyset(&sa.sa_mask);
+                  sigaction(SIGSEGV, &sa, &old_segv);
+
+                  s_in_guard = 1;
+                  if (sigsetjmp(s_jmp_buf, 1) == 0) {
+                      gdm_gettestdl(0);
+                      rc = 0;
+                  } else {
+                      s_ready = 0;
+                      rc = -1;
+                  }
+                  s_in_guard = 0;
+
+                  sigaction(SIGSEGV, &old_segv, NULL);
+                  return rc;
               }
 
               const uint8_t* gd_bridge_get_framebuffer(void) {
@@ -115,15 +248,13 @@ jobs:
           fi
           NDK_BIN=$(dirname "$NDK_CLANG")
 
-          cat << 'EOF' > flet_app/c_src/gd_missing_stubs.c
-          #include <stdint.h>
-          void gd_exit(int code) { (void)code; }
-          EOF
+          : > flet_app/c_src/gd_missing_stubs.c
 
           $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
             -Wno-return-mismatch -Wno-deprecated-non-prototype -Wno-implicit-function-declaration \
             src/goddard/*.c \
             src/goddard/dynlists/*.c \
+            flet_app/c_src/gd_runtime_impl.c \
             flet_app/c_src/gd_bridge.c \
             flet_app/c_src/gd_missing_stubs.c \
             -Iinclude -Isrc -Isrc/goddard -lm \
@@ -137,12 +268,13 @@ jobs:
                    "strlen", "strcpy", "strncpy", "strcmp", "strncmp", "sprintf", "snprintf",
                    "printf", "fprintf", "vsnprintf", "sinf", "cosf", "tanf", "sqrtf", "fabsf",
                    "floorf", "ceilf", "fminf", "fmaxf", "atan2f", "acosf", "asinf", "powf",
-                   "sin", "cos", "sqrt", "fabs", "floor", "ceil", "atan2", "exit", "abort", "gd_exit"}
+                   "sin", "cos", "sqrt", "fabs", "floor", "ceil", "atan2", "exit", "abort",
+                   "sigaction", "sigemptyset", "sigsetjmp", "siglongjmp"}
           extra = [s for s in syms if s not in known and s.isidentifier()]
-          print("Auto-stubbing undefined symbols:", extra)
-          with open("flet_app/c_src/gd_missing_stubs.c", "a") as out:
+          print("Remaining auto-stubbed symbols:", extra)
+          with open("flet_app/c_src/gd_missing_stubs.c", "w") as out:
               for s in extra:
-                  out.write(f"void {s}(void) {{}}\n")
+                  out.write(f"long {s}(void) {{ return 0; }}\n")
           EOF
 
           $NDK_CLANG -shared -fPIC -O2 -std=gnu89 -DNON_MATCHING=1 \
@@ -150,6 +282,7 @@ jobs:
             -Wl,--no-undefined \
             src/goddard/*.c \
             src/goddard/dynlists/*.c \
+            flet_app/c_src/gd_runtime_impl.c \
             flet_app/c_src/gd_bridge.c \
             flet_app/c_src/gd_missing_stubs.c \
             -Iinclude -Isrc -Isrc/goddard -lm \
@@ -157,7 +290,7 @@ jobs:
 
           cp flet_app/libgoddard.so flet_app/src/jniLibs/arm64-v8a/libgoddard.so
 
-      - name: Update main.py for Flet 1.x and UI-first boot
+      - name: Write main.py v13
         run: |
           cat << 'EOF' > flet_app/main.py
           import asyncio
@@ -172,7 +305,7 @@ jobs:
           WIDTH, HEIGHT = 320, 240
 
           async def main(page: ft.Page):
-              page.title = "SM64 Mario Head v12"
+              page.title = "SM64 Mario Head v13"
               page.bgcolor = "#11111B"
               page.padding = 0
 
@@ -268,18 +401,26 @@ jobs:
 
                       gd = ctypes.CDLL(so_path)
                       gd.gd_bridge_init.argtypes = [ctypes.c_int, ctypes.c_int]
+                      gd.gd_bridge_init.restype = ctypes.c_int
                       gd.gd_bridge_touch.argtypes = [
                           ctypes.c_float, ctypes.c_float,
                           ctypes.c_int, ctypes.c_int, ctypes.c_int,
                       ]
+                      gd.gd_bridge_step.restype = ctypes.c_int
                       gd.gd_bridge_get_framebuffer.restype = ctypes.POINTER(ctypes.c_uint8)
 
                       status_text.value = "Initializing Goddard 3D scene..."
                       status_text.update()
                       await asyncio.sleep(0.05)
 
-                      gd.gd_bridge_init(WIDTH, HEIGHT)
-                      status_text.value = "Running (touch and drag Mario's face)"
+                      init_rc = gd.gd_bridge_init(WIDTH, HEIGHT)
+                      if init_rc != 0:
+                          status_text.value = f"Goddard init caught SIGSEGV (rc={init_rc})"
+                          status_text.color = "#F38BA8"
+                          status_text.update()
+                          return
+
+                      status_text.value = "Running v13 (touch and drag Mario's face)"
                       status_text.update()
 
                       while True:
@@ -287,7 +428,13 @@ jobs:
                               touch_x, touch_y,
                               int(is_touching), int(freeze_mode), int(rotate_mode)
                           )
-                          gd.gd_bridge_step()
+                          step_rc = gd.gd_bridge_step()
+                          if step_rc != 0:
+                              status_text.value = f"Goddard step caught SIGSEGV (rc={step_rc})"
+                              status_text.color = "#F38BA8"
+                              status_text.update()
+                              break
+
                           ptr = gd.gd_bridge_get_framebuffer()
                           raw = ctypes.string_at(ptr, WIDTH * HEIGHT * 4)
                           im = Image.frombytes("RGBA", (WIDTH, HEIGHT), raw)
@@ -297,7 +444,7 @@ jobs:
                           head_img.update()
                           await asyncio.sleep(1 / 30)
                   except Exception as ex:
-                      status_text.value = f"Error: {ex} | {traceback.format_exc()}"
+                      status_text.value = "Error: " + str(ex) + "\n" + traceback.format_exc()
                       status_text.color = "#F38BA8"
                       status_text.update()
 
@@ -314,5 +461,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: sm64-mario-head-apk-v12
+          name: sm64-mario-head-apk-v13
           path: flet_app/build/apk/*.apk
